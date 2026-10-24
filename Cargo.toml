@@ -1,0 +1,34 @@
+[package]
+name = "wgpu-dsl"
+version = "0.1.0"
+edition = "2024"
+description = "A declarative domain-specific language and compiler for WebGPU pipelines, dual-sided variables, and render passes."
+license = "Apache-2.0"
+
+[features]
+default = []
+remote = ["dep:wgpu-remote"]
+
+[dependencies]
+wgpu-dsl-macros = { path = "wgpu-dsl-macros" }
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+bytemuck = { version = "1.21", features = ["derive"] }
+wgpu-types = { version = "27", features = ["serde"] }
+thiserror = "2.0"
+futures = "0.3"
+
+# Optional/Default GPU execution backend
+wgpu = { version = "27", features = ["webgl"] }
+pollster = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Remote GPU execution over QUIC / iroh
+wgpu-remote = { path = "/home/melgray/code/wgpu-remote/crates/wgpu-remote", default-features = false, features = ["client", "quic", "wgpu-27"], optional = true }
+web-time = "1.1.0"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+wasm-bindgen-test = "0.3"
+snaptest = { path = "/home/melgray/code/snaptest/crates/snaptest" }
+snaptest-core = { path = "/home/melgray/code/snaptest/crates/snaptest-core" }

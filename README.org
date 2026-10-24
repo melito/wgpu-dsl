@@ -1,0 +1,266 @@
+#+TITLE: wgpu-dsl
+#+AUTHOR: melgray
+#+DESCRIPTION: A declarative DSL and synthesizer for WebGPU pipelines, dual-sided variables, and render passes.
+
+* Overview
+
+~wgpu-dsl~ is a Rust library built on top of ~wgpu~. It provides a declarative builder API that synthesizes WGSL shaders, bind group layouts, and pipeline states at runtime from high-level Rust descriptions.
+
+** Key Features
+
+- *Automatic WGSL Generation*: Define uniforms, storage buffers, vertex buffers, and texture bindings once in Rust; the synthesizer generates matching WGSL struct definitions, attributes, and entry point boilerplate.
+- *Zero-Boilerplate Structs*: Derive ~GpuData~ (or ~GpuLayout~) directly on standard Rust structs. You do not need to import or configure ~bytemuck~, nor do you need to manually calculate or add dummy padding fields (~_pad~) for alignment—the engine and layout synthesizer handle byte alignment and padding automatically.
+- *Flexible Drawing Modes*:
+  - Bufferless / procedural rendering (full-screen passes)
+  - Standard vertex buffers
+  - Multi-buffer hardware instancing
+  - Indexed rendering (~u16~ and ~u32~ index buffers)
+- *Compute & Storage Pipelines*: Declarative compute passes with direct CPU readback and GPU storage buffer updates.
+- *Zero-Lock Resource Cache*: Internal engine pool caches compiled pipelines, bind group layouts, and buffers by atomic ~HandleId~ handles.
+- *Target Flexibility*: Render headless to CPU image buffers or directly to window surfaces with swapchain depth-buffer management.
+
+* Getting Started
+
+Add the dependency to your ~Cargo.toml~:
+
+#+BEGIN_SRC toml
+[dependencies]
+wgpu-dsl = { path = "../wgpu-dsl" }
+#+END_SRC
+
+* Code Examples
+
+** 1. Headless Render with Uniforms and Vertex Buffers
+
+#+BEGIN_SRC rust
+use wgpu_dsl::prelude::*;
+
+#[repr(C)]
+#[derive(Clone, Copy, GpuData)]
+struct Vertex {
+    pos: [f32; 2],
+    color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, GpuData)]
+struct Uniforms {
+    transform: [[f32; 4]; 4],
+    opacity: f32,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut engine = GpuEngine::new().await?;
+    let mut scene = SceneBuilder::new("main_scene");
+
+    let uniforms = scene.uniform("u_config", &Uniforms {
+        transform: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        opacity: 0.9,
+    });
+
+    let vertices = [
+        Vertex { pos: [-0.5, -0.5], color: [1.0, 0.0, 0.0, 1.0] },
+        Vertex { pos: [ 0.5, -0.5], color: [0.0, 1.0, 0.0, 1.0] },
+        Vertex { pos: [ 0.0,  0.5], color: [0.0, 0.0, 1.0, 1.0] },
+    ];
+    let mesh = scene.vertex_buffer("v_mesh", &vertices);
+
+    let pipeline = scene.pipeline("triangle_pipeline")
+        .bind(&uniforms)
+        .bind_buffer(&mesh)
+        .vertex(r#"
+            out.clip_pos = u_config.transform * vec4<f32>(in.pos, 0.0, 1.0);
+            out.color = in.color;
+        "#)
+        .fragment(r#"
+            return in.color * u_config.opacity;
+        "#)
+        .finish();
+
+    let pass = scene.pass("main_pass")
+        .clear(Color::new(0.1, 0.1, 0.1, 1.0))
+        .draw((&pipeline, &mesh))
+        .finish();
+
+    let (image_bytes, profile) = engine.render_to_image_with_profile(&scene, &pass, 800, 600).await?;
+    println!("Rendered frame in {:?}", profile.total_duration);
+
+    Ok(())
+}
+#+END_SRC
+
+** 2. Multi-Buffer Hardware Instancing & Indexed Rendering
+
+#+BEGIN_SRC rust
+use wgpu_dsl::prelude::*;
+
+#[repr(C)]
+#[derive(Clone, Copy, GpuData)]
+struct QuadVertex {
+    pos: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, GpuData)]
+struct InstanceData {
+    offset: [f32; 2],
+    scale: f32,
+}
+
+// In your scene builder:
+let quad_vertices = [
+    QuadVertex { pos: [-0.5, -0.5] },
+    QuadVertex { pos: [ 0.5, -0.5] },
+    QuadVertex { pos: [ 0.5,  0.5] },
+    QuadVertex { pos: [-0.5,  0.5] },
+];
+let quad_indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+let instances: Vec<InstanceData> = (0..100).map(|i| {
+    InstanceData {
+        offset: [(i % 10) as f32 * 0.1, (i / 10) as f32 * 0.1],
+        scale: 0.08,
+    }
+}).collect();
+
+let v_quad = scene.vertex_buffer("v_quad", &quad_vertices);
+let v_inst = scene.instance_buffer("v_inst", &instances);
+let i_quad = scene.index_buffer_u16("i_quad", &quad_indices);
+
+let pipeline = scene.pipeline("instanced_quad")
+    .bind_buffer(&v_quad)
+    .bind_buffer(&v_inst)
+    .vertex(r#"
+        let world_pos = in.pos * in.scale + in.offset;
+        out.clip_pos = vec4<f32>(world_pos, 0.0, 1.0);
+    "#)
+    .fragment(r#"
+        return vec4<f32>(0.2, 0.7, 1.0, 1.0);
+    "#)
+    .finish();
+
+scene.pass("instanced_pass")
+    .clear(Color::BLACK)
+    .draw((&pipeline, &v_quad, &i_quad, 100)) // 100 instanced quads in 1 draw call
+    .finish();
+#+END_SRC
+
+** 3. Compute Pipeline & Storage Buffer Readback
+
+#+BEGIN_SRC rust
+use wgpu_dsl::prelude::*;
+
+#[repr(C)]
+#[derive(Clone, Copy, GpuData)]
+struct Particle {
+    pos: [f32; 2],
+    vel: [f32; 2],
+}
+
+let initial_particles: Vec<Particle> = (0..1024).map(|_| {
+    Particle { pos: [0.0, 0.0], vel: [1.0, 0.5] }
+}).collect();
+
+let storage_buf = scene.storage_buffer("particles", &initial_particles);
+
+let compute_pipe = scene.compute_pipeline("simulate_particles")
+    .bind(&storage_buf)
+    .workgroup_size(64, 1, 1)
+    .compute(r#"
+        let idx = global_id.x;
+        particles[idx].pos += particles[idx].vel * 0.016;
+    "#)
+    .finish();
+
+let compute_pass = scene.compute_pass("step_simulation")
+    .dispatch(&compute_pipe, [16, 1, 1]) // 16 * 64 = 1024 particles
+    .finish();
+
+// Run compute pass and retrieve updated data
+engine.execute_compute_pass(&scene, &compute_pass).await?;
+let updated_particles: Vec<Particle> = engine.read_storage_buffer(&scene, &storage_buf).await?;
+#+END_SRC
+
+** 4. Procedural / Bufferless Full-Screen Quad
+
+#+BEGIN_SRC rust
+let pipeline = scene.pipeline("fullscreen_gradient")
+    .vertex(r#"
+        var pos = array<vec2<f32>, 3>(
+            vec2<f32>(-1.0, -1.0),
+            vec2<f32>( 3.0, -1.0),
+            vec2<f32>(-1.0,  3.0)
+        );
+        let p = pos[in.vertex_index];
+        out.clip_pos = vec4<f32>(p, 0.0, 1.0);
+    "#)
+    .fragment(r#"
+        let uv = in.clip_pos.xy / vec2<f32>(800.0, 600.0);
+        return vec4<f32>(uv.x, uv.y, 0.5, 1.0);
+    "#)
+    .finish();
+
+scene.pass("fullscreen_pass")
+    .clear(Color::BLACK)
+    .draw(&pipeline) // automatically draws 3 procedural vertices
+    .finish();
+#+END_SRC
+
+* Architecture
+
+#+BEGIN_SRC
+  Rust Structs (#[derive(GpuData)])
+                 │
+                 ▼
+          SceneBuilder
+  (Uniforms, Storage, Textures, Samplers, Passes)
+                 │
+                 ▼
+        PipelineSynthesizer
+  (WGSL Generation & std140 Struct Alignment)
+                 │
+                 ▼
+            GpuEngine
+  (Resource Pool, Command Encoding, Hardware Execution)
+                 │
+        ┌────────┴────────┐
+        ▼                 ▼
+  SurfaceTarget     Headless Target
+  (Window Swapchain)  (Raw RGBA Buffer)
+#+END_SRC
+
+* License
+
+Apache-2.0
+
+* Remote GPU Execution (=remote= feature)
+
+When enabled with =--features remote=, ~wgpu-dsl~ integrates with ~wgpu-remote~ to execute declarative compute and graphics pipelines across machines over QUIC:
+
+#+begin_src toml
+[dependencies]
+wgpu-dsl = { version = "0.1", features = ["remote"] }
+#+end_src
+
+#+begin_src rust
+use wgpu_dsl::prelude::*;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Connect to remote GPU server over QUIC
+    let mut engine = GpuEngine::connect_remote_quic(
+        "192.168.1.50:4433",
+        "ca-cert.der",
+    ).await?;
+
+    let mut scene = SceneBuilder::new("remote_compute");
+    // Build and dispatch pipelines normally...
+    Ok(())
+}
+#+end_src
