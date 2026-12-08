@@ -1,6 +1,3 @@
-use snaptest_core::{calculate_sha256, compare_rgba_images, DiffOptions};
-use image::RgbaImage;
-use std::fs;
 use wgpu_dsl::prelude::*;
 
 #[repr(C)]
@@ -14,6 +11,14 @@ struct Vertex {
 #[derive(Copy, Clone, GpuData)]
 struct UniformConfig {
     opacity: f32,
+}
+
+fn count_differing_pixels(a: &[u8], b: &[u8]) -> usize {
+    assert_eq!(a.len(), b.len());
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .filter(|(pa, pb)| pa != pb)
+        .count()
 }
 
 #[tokio::test]
@@ -51,27 +56,18 @@ async fn test_visual_snapshot_diff_and_fingerprinting() {
     let height = 256u32;
 
     // 1. Initial baseline snapshot render
-    let (pixels_frame1, profile1) = engine.render_to_image_with_profile(&scene, &pass, width, height).await.unwrap();
-    let hash1 = calculate_sha256(&pixels_frame1);
-    println!("Baseline Frame Snapshot SHA-256: {} (Rendered in {:?})", hash1, profile1.total_duration);
-    assert!(!hash1.is_empty());
+    let (pixels_frame1, _profile1) = engine.render_to_image_with_profile(&scene, &pass, width, height).await.unwrap();
+    assert_eq!(pixels_frame1.len(), (width * height * 4) as usize);
 
-    let img1 = RgbaImage::from_raw(width, height, pixels_frame1.clone()).expect("Failed to create RgbaImage from raw frame 1");
-    img1.save("snapshot_baseline.png").expect("Failed to save baseline snapshot");
-    println!("Saved baseline snapshot to: snapshot_baseline.png");
-
-    // 2. Render second identical frame and verify 0 pixel diff via snaptest-core
+    // 2. Render second identical frame and verify 0 pixel diff
     let (pixels_frame2, _profile2) = engine.render_to_image_with_profile(&scene, &pass, width, height).await.unwrap();
-    let hash2 = calculate_sha256(&pixels_frame2);
-    assert_eq!(hash1, hash2, "Identical scenes must produce identical snapshot hashes");
+    assert_eq!(
+        count_differing_pixels(&pixels_frame1, &pixels_frame2),
+        0,
+        "Identical scenes must produce identical frames"
+    );
 
-    let img2 = RgbaImage::from_raw(width, height, pixels_frame2).expect("Failed to create RgbaImage from raw frame 2");
-    let diff = compare_rgba_images(&img1, &img2, Some(DiffOptions::default()), hash2.clone(), Some(hash1.clone())).unwrap();
-    assert!(diff.is_match, "Identical frame comparison must be a match");
-    assert_eq!(diff.mismatch_pixels, 0, "Identical frame comparison must have 0 mismatch pixels");
-    assert_eq!(diff.mismatch_percentage, 0.0, "Identical frame mismatch percentage must be 0.0%");
-
-    // 3. Mutate scene uniform and verify snaptest detects the visual delta
+    // 3. Mutate scene uniform and verify pixel delta is detected
     let mut scene_mutated = SceneBuilder::new("mutated_scene");
     let mutated_uniforms = scene_mutated.uniform("u_config", &UniformConfig { opacity: 0.4 });
     let mutated_mesh = scene_mutated.vertex_buffer("v_mesh", &vertices);
@@ -94,26 +90,8 @@ async fn test_visual_snapshot_diff_and_fingerprinting() {
         .finish();
 
     let (pixels_mutated, _profile3) = engine.render_to_image_with_profile(&scene_mutated, &mutated_pass, width, height).await.unwrap();
-    let hash_mutated = calculate_sha256(&pixels_mutated);
-    assert_ne!(hash1, hash_mutated, "Mutated scene must produce a different snapshot hash");
-
-    let img_mutated = RgbaImage::from_raw(width, height, pixels_mutated).expect("Failed to create RgbaImage from mutated frame");
-    img_mutated.save("snapshot_mutated.png").expect("Failed to save mutated snapshot");
-    println!("Saved mutated snapshot to: snapshot_mutated.png");
-
-    let mutated_diff = compare_rgba_images(&img1, &img_mutated, Some(DiffOptions::default()), hash_mutated, Some(hash1)).unwrap();
-    println!(
-        "Mutated Visual Diff: {} pixels different ({:.2}%)",
-        mutated_diff.mismatch_pixels,
-        mutated_diff.mismatch_percentage
+    assert!(
+        count_differing_pixels(&pixels_frame1, &pixels_mutated) > 0,
+        "Visual diff must detect modified opacity"
     );
-    assert!(!mutated_diff.is_match, "Mutated snapshot must not match original");
-    assert!(mutated_diff.mismatch_pixels > 0, "Visual diff must detect modified opacity");
-
-    if let Some(diff_bytes) = &mutated_diff.diff_png_bytes {
-        fs::write("snapshot_diff_overlay.png", diff_bytes).expect("Failed to save diff overlay PNG");
-        println!("Saved visual diff overlay to: snapshot_diff_overlay.png (divergent pixels highlighted in neon magenta #ff007f)");
-    }
-
-    println!("Snaptest visual snapshot & regression verification passed successfully!");
 }
