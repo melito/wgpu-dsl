@@ -14,7 +14,9 @@ use std::time::Instant;
 use bytemuck::Pod;
 use wgpu::util::DeviceExt;
 
-use crate::builder::{ComputePassHandle, PassHandle, SceneBuilder, StorageBufferHandle};
+use crate::builder::{
+    ComputePassHandle, PassHandle, SceneBuilder, StorageBufferHandle, TextureArrayHandle,
+};
 use crate::profile::ProfileReport;
 use crate::spec::{ComputePipelineSpec, HandleId, IndexFormat, PipelineSpec, ResourceSpec};
 use crate::synthesizer::PipelineSynthesizer;
@@ -288,6 +290,133 @@ impl GpuEngine {
         }
     }
 
+    /// Ensures a cached `Texture2DArray` (`Rgba8Unorm`, `D2Array` view) exists with the requested geometry.
+    pub fn ensure_texture_2d_array(
+        &mut self,
+        name: &HandleId,
+        width: u32,
+        height: u32,
+        layers: u32,
+        mip_level_count: u32,
+    ) {
+        if let Some((_, _, ew, eh, el, em)) = self.pool.texture_arrays.get(name) {
+            if *ew == width && *eh == height && *el == layers && *em == mip_level_count {
+                return;
+            }
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(name.as_ref()),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let replaced = self.pool.texture_arrays.contains_key(name);
+        self.pool.texture_arrays.insert(
+            Arc::clone(name),
+            (texture, view, width, height, layers, mip_level_count),
+        );
+        if replaced {
+            self.pool.invalidate_bind_groups();
+        }
+    }
+
+    /// Upload an RGBA8 pixel slice into a single `layer` of a `Texture2DArray`,
+    /// optionally generating a box-filtered mipmap chain up to `handle.mip_level_count`.
+    pub fn upload_texture_2d_array_layer(
+        &mut self,
+        handle: &TextureArrayHandle,
+        layer: u32,
+        rgba: &[u8],
+        generate_mips: bool,
+    ) -> bool {
+        let expected = (handle.width as usize) * (handle.height as usize) * 4;
+        if layer >= handle.layers || rgba.len() < expected {
+            return false;
+        }
+        self.ensure_texture_2d_array(
+            &handle.name,
+            handle.width,
+            handle.height,
+            handle.layers,
+            handle.mip_level_count,
+        );
+        let Some((tex, _, _, _, _, mip_count)) = self.pool.texture_arrays.get(&handle.name) else {
+            return false;
+        };
+        let levels = if generate_mips { *mip_count } else { 1 };
+        let mut cur_w = handle.width;
+        let mut cur_h = handle.height;
+        let mut cur_buf = rgba[..expected].to_vec();
+
+        for mip in 0..levels {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cur_buf,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(cur_w * 4),
+                    rows_per_image: Some(cur_h),
+                },
+                wgpu::Extent3d {
+                    width: cur_w,
+                    height: cur_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if mip + 1 >= levels || (cur_w == 1 && cur_h == 1) {
+                break;
+            }
+            let next_w = (cur_w / 2).max(1);
+            let next_h = (cur_h / 2).max(1);
+            let mut next_buf = vec![0u8; (next_w as usize) * (next_h as usize) * 4];
+            for y in 0..next_h {
+                let sy0 = (y * 2).min(cur_h - 1) as usize;
+                let sy1 = (y * 2 + 1).min(cur_h - 1) as usize;
+                for x in 0..next_w {
+                    let sx0 = (x * 2).min(cur_w - 1) as usize;
+                    let sx1 = (x * 2 + 1).min(cur_w - 1) as usize;
+                    let i00 = (sy0 * (cur_w as usize) + sx0) * 4;
+                    let i10 = (sy0 * (cur_w as usize) + sx1) * 4;
+                    let i01 = (sy1 * (cur_w as usize) + sx0) * 4;
+                    let i11 = (sy1 * (cur_w as usize) + sx1) * 4;
+                    let dst = ((y as usize) * (next_w as usize) + (x as usize)) * 4;
+                    for c in 0..4 {
+                        let sum = cur_buf[i00 + c] as u32
+                            + cur_buf[i10 + c] as u32
+                            + cur_buf[i01 + c] as u32
+                            + cur_buf[i11 + c] as u32;
+                        next_buf[dst + c] = ((sum + 2) / 4) as u8;
+                    }
+                }
+            }
+            cur_w = next_w;
+            cur_h = next_h;
+            cur_buf = next_buf;
+        }
+        true
+    }
+
     /// Gets or creates a cached GPU Sampler.
     pub fn create_sampler(
         &mut self,
@@ -525,6 +654,9 @@ impl GpuEngine {
             match res {
                 ResourceSpec::Uniform { name, data, .. } => self.upload_uniform_buffer(name, data),
                 ResourceSpec::Texture2D { name, width, height, data } => self.upload_texture_2d(name, *width, *height, data),
+                ResourceSpec::Texture2DArray { name, width, height, layers, mip_level_count } => {
+                    self.ensure_texture_2d_array(name, *width, *height, *layers, *mip_level_count);
+                }
                 ResourceSpec::Sampler { name, address_mode_u, address_mode_v, mag_filter, min_filter, mipmap_filter } => {
                     self.create_sampler(name, *address_mode_u, *address_mode_v, *mag_filter, *min_filter, *mipmap_filter);
                 }
@@ -898,6 +1030,9 @@ impl GpuEngine {
                     match res {
                         ResourceSpec::Uniform { name, data, .. } => self.upload_uniform_buffer(name, data),
                         ResourceSpec::Texture2D { name, width, height, data } => self.upload_texture_2d(name, *width, *height, data),
+                ResourceSpec::Texture2DArray { name, width, height, layers, mip_level_count } => {
+                    self.ensure_texture_2d_array(name, *width, *height, *layers, *mip_level_count);
+                }
                         ResourceSpec::Sampler { name, address_mode_u, address_mode_v, mag_filter, min_filter, mipmap_filter } => {
                             self.create_sampler(name, *address_mode_u, *address_mode_v, *mag_filter, *min_filter, *mipmap_filter);
                         }

@@ -6,6 +6,7 @@ pub enum BindingKind {
     Uniform,
     Storage { read_only: bool },
     Texture2D,
+    Texture2DArray,
     Sampler,
 }
 
@@ -30,6 +31,11 @@ impl BindingKind {
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
+            Self::Texture2DArray => wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
             Self::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         }
     }
@@ -37,7 +43,7 @@ impl BindingKind {
     /// Returns the default shader stage visibility for this binding kind.
     pub fn default_visibility(&self, fallback: wgpu::ShaderStages) -> wgpu::ShaderStages {
         match self {
-            Self::Texture2D | Self::Sampler => wgpu::ShaderStages::FRAGMENT,
+            Self::Texture2D | Self::Texture2DArray | Self::Sampler => wgpu::ShaderStages::FRAGMENT,
             _ => fallback,
         }
     }

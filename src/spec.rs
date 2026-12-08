@@ -231,6 +231,13 @@ pub enum ResourceSpec {
         height: u32,
         data: Vec<u8>,
     },
+    Texture2DArray {
+        name: HandleId,
+        width: u32,
+        height: u32,
+        layers: u32,
+        mip_level_count: u32,
+    },
     Sampler {
         name: HandleId,
         address_mode_u: AddressMode,
@@ -257,6 +264,7 @@ impl ResourceSpec {
             ResourceSpec::VertexBuffer { name, .. } => name.as_ref(),
             ResourceSpec::IndexBuffer { name, .. } => name.as_ref(),
             ResourceSpec::Texture2D { name, .. } => name.as_ref(),
+            ResourceSpec::Texture2DArray { name, .. } => name.as_ref(),
             ResourceSpec::Sampler { name, .. } => name.as_ref(),
             ResourceSpec::StorageBuffer { name, .. } => name.as_ref(),
         }
@@ -269,6 +277,7 @@ impl ResourceSpec {
             ResourceSpec::VertexBuffer { name, .. } => Arc::clone(name),
             ResourceSpec::IndexBuffer { name, .. } => Arc::clone(name),
             ResourceSpec::Texture2D { name, .. } => Arc::clone(name),
+            ResourceSpec::Texture2DArray { name, .. } => Arc::clone(name),
             ResourceSpec::Sampler { name, .. } => Arc::clone(name),
             ResourceSpec::StorageBuffer { name, .. } => Arc::clone(name),
         }

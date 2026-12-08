@@ -13,6 +13,7 @@ pub struct GpuResourcePool {
     pub vertex_buffers: HashMap<HandleId, (wgpu::Buffer, usize)>,
     pub index_buffers: HashMap<HandleId, (wgpu::Buffer, usize, IndexFormat)>,
     pub textures: HashMap<HandleId, (wgpu::Texture, wgpu::TextureView, u32, u32)>,
+    pub texture_arrays: HashMap<HandleId, (wgpu::Texture, wgpu::TextureView, u32, u32, u32, u32)>,
     pub samplers: HashMap<HandleId, wgpu::Sampler>,
     pub storage_buffers: HashMap<HandleId, (wgpu::Buffer, usize)>,
 }
@@ -36,6 +37,7 @@ impl GpuResourcePool {
         self.vertex_buffers.clear();
         self.index_buffers.clear();
         self.textures.clear();
+        self.texture_arrays.clear();
         self.samplers.clear();
         self.storage_buffers.clear();
     }
@@ -50,6 +52,12 @@ impl GpuResourcePool {
                 }
             }),
             BindingKind::Texture2D => self.textures.get(&binding.name).map(|(_, view, _, _)| {
+                wgpu::BindGroupEntry {
+                    binding: binding.binding,
+                    resource: wgpu::BindingResource::TextureView(view),
+                }
+            }),
+            BindingKind::Texture2DArray => self.texture_arrays.get(&binding.name).map(|(_, view, _, _, _, _)| {
                 wgpu::BindGroupEntry {
                     binding: binding.binding,
                     resource: wgpu::BindingResource::TextureView(view),

@@ -58,6 +58,23 @@ impl ResourceSynthesizer {
         }
     }
 
+    /// Synthesizes a 2D Texture Array binding (`texture_2d_array<f32>`).
+    pub fn synthesize_texture_2d_array(
+        emitter: &mut WgslEmitter,
+        name: &HandleId,
+        binding_idx: u32,
+    ) -> SynthesizedBinding {
+        emitter.emit_resource_var(0, binding_idx, None, name, "texture_2d_array<f32>");
+
+        SynthesizedBinding {
+            name: Arc::clone(name),
+            group: 0,
+            binding: binding_idx,
+            kind: BindingKind::Texture2DArray,
+            wgsl_struct_name: None,
+        }
+    }
+
     /// Synthesizes a Sampler binding.
     pub fn synthesize_sampler(
         emitter: &mut WgslEmitter,
@@ -174,6 +191,10 @@ impl ResourceSynthesizer {
             }
             ResourceSpec::Texture2D { name, .. } => {
                 bindings.push(Self::synthesize_texture_2d(emitter, name, *binding_idx));
+                *binding_idx += 1;
+            }
+            ResourceSpec::Texture2DArray { name, .. } => {
+                bindings.push(Self::synthesize_texture_2d_array(emitter, name, *binding_idx));
                 *binding_idx += 1;
             }
             ResourceSpec::Sampler { name, .. } => {

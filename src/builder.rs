@@ -44,6 +44,16 @@ pub struct TextureHandle {
     pub height: u32,
 }
 
+/// Typed handle to a bound GPU 2D Texture Array resource (`texture_2d_array<f32>`).
+#[derive(Debug, Clone)]
+pub struct TextureArrayHandle {
+    pub name: HandleId,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub mip_level_count: u32,
+}
+
 /// Typed handle to a bound GPU Sampler resource.
 #[derive(Debug, Clone)]
 pub struct SamplerHandle {
@@ -332,6 +342,35 @@ impl SceneBuilder {
             name: id,
             width,
             height,
+        }
+    }
+
+    pub fn texture_2d_array(
+        &mut self,
+        name: impl AsRef<str>,
+        width: u32,
+        height: u32,
+        layers: u32,
+        mip_level_count: u32,
+    ) -> TextureArrayHandle {
+        assert!(width > 0 && height > 0, "texture_2d_array width and height must be > 0");
+        assert!(layers > 0, "texture_2d_array layers must be > 0");
+        assert!(mip_level_count > 0, "texture_2d_array mip_level_count must be > 0");
+        let id = make_id(name);
+        self.spec.add_resource(ResourceSpec::Texture2DArray {
+            name: Arc::clone(&id),
+            width,
+            height,
+            layers,
+            mip_level_count,
+        });
+
+        TextureArrayHandle {
+            name: id,
+            width,
+            height,
+            layers,
+            mip_level_count,
         }
     }
 
@@ -647,6 +686,11 @@ impl<'a> PipelineBuilder<'a> {
     }
 
     pub fn bind_texture(mut self, handle: &TextureHandle) -> Self {
+        self.bound_resources.push(Arc::clone(&handle.name));
+        self
+    }
+
+    pub fn bind_texture_array(mut self, handle: &TextureArrayHandle) -> Self {
         self.bound_resources.push(Arc::clone(&handle.name));
         self
     }

@@ -11,7 +11,8 @@ pub mod types;
 pub use builder::{
     ComputePassBuilder, ComputePassHandle, ComputePipelineBuilder, ComputePipelineHandle,
     IndexBufferHandle, PassBuilder, PassHandle, PipelineBuilder, PipelineHandle, SamplerHandle,
-    SceneBuilder, StorageBufferHandle, TextureHandle, UniformHandle, VertexBufferHandle,
+    SceneBuilder, StorageBufferHandle, TextureArrayHandle, TextureHandle, UniformHandle,
+    VertexBufferHandle,
 };
 pub use color::{Color, Extent2D};
 pub use engine::{
