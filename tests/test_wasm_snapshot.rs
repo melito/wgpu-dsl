@@ -7,7 +7,6 @@ wasm_bindgen_test_configure!(run_in_browser);
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen_test]
 async fn test_wasm_scene_and_synthesizer_snapshot() {
-    use snaptest_core::calculate_sha256;
     use wgpu_dsl::prelude::*;
 
     #[repr(C)]
@@ -26,8 +25,7 @@ async fn test_wasm_scene_and_synthesizer_snapshot() {
         .finish();
 
     let synthesized = wgpu_dsl::PipelineSynthesizer::synthesize(&scene.spec.pipelines[0], &scene.spec.resources).unwrap();
-    let hash = calculate_sha256(synthesized.wgsl_source.as_bytes());
-    assert!(!hash.is_empty());
+    assert!(!synthesized.wgsl_source.is_empty());
     assert!(synthesized.wgsl_source.contains("struct VertexInput"));
     assert!(synthesized.wgsl_source.contains("fn vs_main"));
 }

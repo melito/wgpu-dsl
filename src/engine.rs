@@ -7,11 +7,16 @@ pub use pipeline::{CompiledComputePipeline, CompiledPipeline};
 pub use pool::GpuResourcePool;
 
 use std::sync::Arc;
+#[cfg(feature = "wasm")]
 use web_time::Instant;
+#[cfg(not(feature = "wasm"))]
+use std::time::Instant;
 use bytemuck::Pod;
 use wgpu::util::DeviceExt;
 
-use crate::builder::{ComputePassHandle, PassHandle, SceneBuilder, StorageBufferHandle};
+use crate::builder::{
+    ComputePassHandle, PassHandle, SceneBuilder, StorageBufferHandle, TextureArrayHandle,
+};
 use crate::profile::ProfileReport;
 use crate::spec::{ComputePipelineSpec, HandleId, IndexFormat, PipelineSpec, ResourceSpec};
 use crate::synthesizer::PipelineSynthesizer;
@@ -27,6 +32,7 @@ pub struct GpuEngine {
 
 impl GpuEngine {
     /// Lists all physical GPUs / graphics adapters detected on the system.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn list_adapters() -> Vec<AdapterInfo> {
         AdapterInfo::list_adapters()
     }
@@ -37,6 +43,7 @@ impl GpuEngine {
     }
 
     /// Helper to find a specific device type or fallback to power preference.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn request_by_type(
         device_type: wgpu::DeviceType,
         fallback_preference: wgpu::PowerPreference,
@@ -59,18 +66,30 @@ impl GpuEngine {
     }
 
     /// Initializes by explicitly searching for a dedicated Discrete GPU.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn request_discrete() -> Result<Self, Box<dyn std::error::Error>> {
         Self::request_by_type(wgpu::DeviceType::DiscreteGpu, wgpu::PowerPreference::HighPerformance).await
     }
 
     /// Initializes requesting a low-power (integrated) GPU or software fallback.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn request_low_power() -> Result<Self, Box<dyn std::error::Error>> {
         Self::request_by_type(wgpu::DeviceType::IntegratedGpu, wgpu::PowerPreference::LowPower).await
     }
 
     /// Initializes requesting a software / CPU adapter.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn request_cpu() -> Result<Self, Box<dyn std::error::Error>> {
         Self::request_by_type(wgpu::DeviceType::Cpu, wgpu::PowerPreference::LowPower).await
+    }
+
+    /// Initializes a local hardware GPU, falling back to a software / CPU adapter
+    /// (e.g. Mesa Lavapipe / llvmpipe via `force_fallback_adapter: true`) when no hardware GPU is available.
+    pub async fn new_with_fallback() -> Result<Self, Box<dyn std::error::Error>> {
+        if let Ok(engine) = Self::with_options(wgpu::PowerPreference::HighPerformance, false).await {
+            return Ok(engine);
+        }
+        Self::with_options(wgpu::PowerPreference::LowPower, true).await
     }
 
     /// Initializes with specific power preference and fallback options.
@@ -215,7 +234,7 @@ impl GpuEngine {
         self.pool.index_buffers.insert(Arc::clone(name), (buffer, min_size as usize, format));
     }
 
-    /// Gets or creates a cached 2D Texture.
+    /// Gets or creates a cached 2D Texture, updating pixels in-place via DMA when dimensions match.
     pub fn upload_texture_2d(&mut self, name: &HandleId, width: u32, height: u32, data: &[u8]) {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let size = wgpu::Extent3d {
@@ -223,6 +242,29 @@ impl GpuEngine {
             height,
             depth_or_array_layers: 1,
         };
+
+        if let Some((tex, _, existing_w, existing_h)) = self.pool.textures.get(name) {
+            if *existing_w == size.width && *existing_h == size.height {
+                if !data.is_empty() {
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        data,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(size.width * 4),
+                            rows_per_image: Some(size.height),
+                        },
+                        size,
+                    );
+                }
+                return;
+            }
+        }
 
         let texture = self.device.create_texture_with_data(
             &self.queue,
@@ -240,8 +282,139 @@ impl GpuEngine {
             data,
         );
 
+        let replaced = self.pool.textures.contains_key(name);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.pool.textures.insert(Arc::clone(name), (texture, view, width, height));
+        self.pool.textures.insert(Arc::clone(name), (texture, view, size.width, size.height));
+        if replaced {
+            self.pool.invalidate_bind_groups();
+        }
+    }
+
+    /// Ensures a cached `Texture2DArray` (`Rgba8Unorm`, `D2Array` view) exists with the requested geometry.
+    pub fn ensure_texture_2d_array(
+        &mut self,
+        name: &HandleId,
+        width: u32,
+        height: u32,
+        layers: u32,
+        mip_level_count: u32,
+    ) {
+        if let Some((_, _, ew, eh, el, em)) = self.pool.texture_arrays.get(name) {
+            if *ew == width && *eh == height && *el == layers && *em == mip_level_count {
+                return;
+            }
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(name.as_ref()),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let replaced = self.pool.texture_arrays.contains_key(name);
+        self.pool.texture_arrays.insert(
+            Arc::clone(name),
+            (texture, view, width, height, layers, mip_level_count),
+        );
+        if replaced {
+            self.pool.invalidate_bind_groups();
+        }
+    }
+
+    /// Upload an RGBA8 pixel slice into a single `layer` of a `Texture2DArray`,
+    /// optionally generating a box-filtered mipmap chain up to `handle.mip_level_count`.
+    pub fn upload_texture_2d_array_layer(
+        &mut self,
+        handle: &TextureArrayHandle,
+        layer: u32,
+        rgba: &[u8],
+        generate_mips: bool,
+    ) -> bool {
+        let expected = (handle.width as usize) * (handle.height as usize) * 4;
+        if layer >= handle.layers || rgba.len() < expected {
+            return false;
+        }
+        self.ensure_texture_2d_array(
+            &handle.name,
+            handle.width,
+            handle.height,
+            handle.layers,
+            handle.mip_level_count,
+        );
+        let Some((tex, _, _, _, _, mip_count)) = self.pool.texture_arrays.get(&handle.name) else {
+            return false;
+        };
+        let levels = if generate_mips { *mip_count } else { 1 };
+        let mut cur_w = handle.width;
+        let mut cur_h = handle.height;
+        let mut cur_buf = rgba[..expected].to_vec();
+
+        for mip in 0..levels {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cur_buf,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(cur_w * 4),
+                    rows_per_image: Some(cur_h),
+                },
+                wgpu::Extent3d {
+                    width: cur_w,
+                    height: cur_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if mip + 1 >= levels || (cur_w == 1 && cur_h == 1) {
+                break;
+            }
+            let next_w = (cur_w / 2).max(1);
+            let next_h = (cur_h / 2).max(1);
+            let mut next_buf = vec![0u8; (next_w as usize) * (next_h as usize) * 4];
+            for y in 0..next_h {
+                let sy0 = (y * 2).min(cur_h - 1) as usize;
+                let sy1 = (y * 2 + 1).min(cur_h - 1) as usize;
+                for x in 0..next_w {
+                    let sx0 = (x * 2).min(cur_w - 1) as usize;
+                    let sx1 = (x * 2 + 1).min(cur_w - 1) as usize;
+                    let i00 = (sy0 * (cur_w as usize) + sx0) * 4;
+                    let i10 = (sy0 * (cur_w as usize) + sx1) * 4;
+                    let i01 = (sy1 * (cur_w as usize) + sx0) * 4;
+                    let i11 = (sy1 * (cur_w as usize) + sx1) * 4;
+                    let dst = ((y as usize) * (next_w as usize) + (x as usize)) * 4;
+                    for c in 0..4 {
+                        let sum = cur_buf[i00 + c] as u32
+                            + cur_buf[i10 + c] as u32
+                            + cur_buf[i01 + c] as u32
+                            + cur_buf[i11 + c] as u32;
+                        next_buf[dst + c] = ((sum + 2) / 4) as u8;
+                    }
+                }
+            }
+            cur_w = next_w;
+            cur_h = next_h;
+            cur_buf = next_buf;
+        }
+        true
     }
 
     /// Gets or creates a cached GPU Sampler.
@@ -290,7 +463,11 @@ impl GpuEngine {
         if !data.is_empty() {
             self.queue.write_buffer(&buffer, 0, data);
         }
+        let replaced = self.pool.storage_buffers.contains_key(name);
         self.pool.storage_buffers.insert(Arc::clone(name), (buffer, min_size as usize));
+        if replaced {
+            self.pool.invalidate_bind_groups();
+        }
     }
 
     /// Compiles or retrieves a cached render pipeline for a given graphics pipeline spec.
@@ -299,8 +476,10 @@ impl GpuEngine {
         pipeline: &PipelineSpec,
         resources: &[ResourceSpec],
         target_format: wgpu::TextureFormat,
+        sample_count_override: Option<u32>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let cache_key = (Arc::clone(&pipeline.name), target_format);
+        let sample_count = sample_count_override.unwrap_or(pipeline.sample_count);
+        let cache_key = (Arc::clone(&pipeline.name), target_format, sample_count);
 
         if !self.pool.pipelines.contains_key(&cache_key) {
             let synthesized = PipelineSynthesizer::synthesize(pipeline, resources)
@@ -347,7 +526,11 @@ impl GpuEngine {
                 depth_write_enabled: ds.depth_write_enabled,
                 depth_compare: ds.depth_compare.into(),
                 stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: ds.bias_constant,
+                    slope_scale: ds.bias_slope_scale,
+                    clamp: 0.0,
+                },
             });
 
             let render_pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -379,7 +562,11 @@ impl GpuEngine {
                     conservative: false,
                 },
                 depth_stencil: depth_stencil_state,
-                multisample: wgpu::MultisampleState::default(),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
                 multiview: None,
                 cache: None,
             });
@@ -467,6 +654,9 @@ impl GpuEngine {
             match res {
                 ResourceSpec::Uniform { name, data, .. } => self.upload_uniform_buffer(name, data),
                 ResourceSpec::Texture2D { name, width, height, data } => self.upload_texture_2d(name, *width, *height, data),
+                ResourceSpec::Texture2DArray { name, width, height, layers, mip_level_count } => {
+                    self.ensure_texture_2d_array(name, *width, *height, *layers, *mip_level_count);
+                }
                 ResourceSpec::Sampler { name, address_mode_u, address_mode_v, mag_filter, min_filter, mipmap_filter } => {
                     self.create_sampler(name, *address_mode_u, *address_mode_v, *mag_filter, *min_filter, *mipmap_filter);
                 }
@@ -611,6 +801,7 @@ impl GpuEngine {
         buffer_slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
 
         rx.await?.map_err(|e| format!("Staging map error: {:?}", e))?;
@@ -649,6 +840,7 @@ impl GpuEngine {
             .ok_or_else(|| format!("Pass '{}' not found in scene", pass_handle.name))?;
 
         let format = wgpu::TextureFormat::Rgba8Unorm;
+        let sample_count = pass.sample_count;
         let texture_desc = wgpu::TextureDescriptor {
             label: Some("Offscreen Target"),
             size: wgpu::Extent3d {
@@ -666,6 +858,26 @@ impl GpuEngine {
         let target_texture = self.device.create_texture(&texture_desc);
         let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let msaa_view = if sample_count > 1 {
+            let msaa_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Offscreen MSAA Target"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            Some(msaa_texture.create_view(&wgpu::TextureViewDescriptor::default()))
+        } else {
+            None
+        };
+
         let depth_view = if let Some(depth_spec) = &pass.depth_attachment {
             let depth_texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Depth Target"),
@@ -675,7 +887,7 @@ impl GpuEngine {
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count,
                 dimension: wgpu::TextureDimension::D2,
                 format: depth_spec.format.into(),
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -708,6 +920,7 @@ impl GpuEngine {
             scene,
             pass,
             &target_view,
+            msaa_view.as_ref(),
             depth_view.as_ref(),
             format,
             &mut encoder,
@@ -738,6 +951,7 @@ impl GpuEngine {
 
         let gpu_start = Instant::now();
         self.queue.submit(std::iter::once(encoder.finish()));
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         let gpu_execution_duration = gpu_start.elapsed();
 
@@ -747,6 +961,7 @@ impl GpuEngine {
         buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
 
         rx.await?.map_err(|e| format!("Buffer map error: {:?}", e))?;
@@ -782,29 +997,52 @@ impl GpuEngine {
         Ok((unpadded_rgba, report))
     }
 
-    /// Internal command recorder to draw a pass onto any given `TextureView` with optional depth buffer.
+    /// Internal command recorder to draw a pass onto any given `TextureView` with optional MSAA & depth buffer.
     pub(crate) fn record_render_pass_internal(
         &mut self,
         scene: &SceneBuilder,
         pass: &crate::spec::PassSpec,
         target_view: &wgpu::TextureView,
+        msaa_view: Option<&wgpu::TextureView>,
         depth_view: Option<&wgpu::TextureView>,
         target_format: wgpu::TextureFormat,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<u32, Box<dyn std::error::Error>> {
-        // 1. Pre-warm pipelines, buffers, and bind groups
+        let pass_samples = pass.sample_count;
+        // 1a. Compile pipelines and upload all referenced GPU resources first so any
+        //     texture/storage reallocation invalidates bind groups BEFORE pass bind groups are built.
         for draw in &pass.draw_calls {
             let pipeline_spec = scene.spec.pipelines.iter().find(|p| p.name == draw.pipeline_name)
                 .ok_or_else(|| format!("Pipeline '{}' not found in scene", draw.pipeline_name))?;
 
-            self.compile_pipeline(pipeline_spec, &scene.spec.resources, target_format)?;
-            let compiled = self.pool.pipelines.get(&(Arc::clone(&pipeline_spec.name), target_format)).unwrap();
-            let bgl_clone = compiled.bind_group_layout.clone();
-            let name_clone = compiled.synthesized.name.clone();
-            let bindings_clone = compiled.synthesized.bindings.clone();
+            self.compile_pipeline(pipeline_spec, &scene.spec.resources, target_format, Some(pass_samples))?;
+            let bindings_clone = self
+                .pool
+                .pipelines
+                .get(&(Arc::clone(&pipeline_spec.name), target_format, pass_samples))
+                .unwrap()
+                .synthesized
+                .bindings
+                .clone();
 
-            if let Some(bgl) = bgl_clone {
-                self.prepare_bind_group(&name_clone, &bgl, &bindings_clone, scene)?;
+            for b in &bindings_clone {
+                if let Some(res) = scene.spec.resources.iter().find(|r| r.name() == b.name.as_ref()) {
+                    match res {
+                        ResourceSpec::Uniform { name, data, .. } => self.upload_uniform_buffer(name, data),
+                        ResourceSpec::Texture2D { name, width, height, data } => self.upload_texture_2d(name, *width, *height, data),
+                ResourceSpec::Texture2DArray { name, width, height, layers, mip_level_count } => {
+                    self.ensure_texture_2d_array(name, *width, *height, *layers, *mip_level_count);
+                }
+                        ResourceSpec::Sampler { name, address_mode_u, address_mode_v, mag_filter, min_filter, mipmap_filter } => {
+                            self.create_sampler(name, *address_mode_u, *address_mode_v, *mag_filter, *min_filter, *mipmap_filter);
+                        }
+                        ResourceSpec::StorageBuffer { name, .. } => {
+                            let data = scene.raw_storage_buffers.get(name).map(|v| v.as_slice()).unwrap_or(&[]);
+                            self.upload_storage_buffer(name, data);
+                        }
+                        _ => {}
+                    }
+                }
             }
 
             // Pre-warm all vertex buffers bound to this pipeline
@@ -826,6 +1064,18 @@ impl GpuEngine {
             }
         }
 
+        // 1b. Now build any missing BindGroups cleanly after all resources are uploaded.
+        for draw in &pass.draw_calls {
+            let compiled = self.pool.pipelines.get(&(Arc::clone(&draw.pipeline_name), target_format, pass_samples)).unwrap();
+            let bgl_clone = compiled.bind_group_layout.clone();
+            let name_clone = compiled.synthesized.name.clone();
+            let bindings_clone = compiled.synthesized.bindings.clone();
+
+            if let Some(bgl) = bgl_clone {
+                self.prepare_bind_group(&name_clone, &bgl, &bindings_clone, scene)?;
+            }
+        }
+
         let load_op = match pass.clear_color {
             Some(color) => wgpu::LoadOp::Clear(color.into()),
             None => wgpu::LoadOp::Load,
@@ -843,12 +1093,17 @@ impl GpuEngine {
             }
         });
 
+        let (color_view, resolve_target) = match msaa_view {
+            Some(mv) => (mv, Some(target_view)),
+            None => (target_view, None),
+        };
+
         let mut total_vertices = 0u32;
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(pass.name.as_ref()),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target_view,
-                resolve_target: None,
+                view: color_view,
+                resolve_target,
                 depth_slice: None,
                 ops: wgpu::Operations {
                     load: load_op,
@@ -862,8 +1117,20 @@ impl GpuEngine {
 
         for draw in &pass.draw_calls {
             let pipeline_spec = scene.spec.pipelines.iter().find(|p| p.name == draw.pipeline_name).unwrap();
-            let compiled = self.pool.pipelines.get(&(Arc::clone(&pipeline_spec.name), target_format)).unwrap();
+            let compiled = self.pool.pipelines.get(&(Arc::clone(&pipeline_spec.name), target_format, pass_samples)).unwrap();
             let bind_group = self.pool.bind_groups.get(&compiled.synthesized.name);
+
+            let instance_count = draw.instance_count.unwrap_or(1);
+            if instance_count == 0 {
+                continue;
+            }
+
+            if let Some(ib_name) = &draw.index_buffer_name {
+                let (_, index_count, _) = scene.raw_index_buffers.get(ib_name).unwrap();
+                if draw.index_count.unwrap_or(*index_count) == 0 {
+                    continue;
+                }
+            }
 
             render_pass.set_pipeline(&compiled.render_pipeline);
             if let Some(bg) = bind_group {
@@ -875,10 +1142,19 @@ impl GpuEngine {
 
             for res_name in &pipeline_spec.bound_resources {
                 if let Some((_, vertex_count, step_mode)) = scene.raw_vertex_buffers.get(res_name) {
-                    if let Some((vb, _)) = self.pool.vertex_buffers.get(res_name) {
+                    let effective_name = if bound_vb_count == 0 {
+                        draw.vertex_buffer_name.as_ref().unwrap_or(res_name)
+                    } else {
+                        res_name
+                    };
+                    if let Some((vb, _)) = self.pool.vertex_buffers.get(effective_name) {
                         render_pass.set_vertex_buffer(bound_vb_count, vb.slice(..));
                         if *step_mode == crate::spec::StepMode::Vertex && primary_vertex_count == 0 {
-                            primary_vertex_count = *vertex_count;
+                            primary_vertex_count = scene
+                                .raw_vertex_buffers
+                                .get(effective_name)
+                                .map(|(_, c, _)| *c)
+                                .unwrap_or(*vertex_count);
                         }
                         bound_vb_count += 1;
                     }
@@ -896,8 +1172,6 @@ impl GpuEngine {
                 }
             }
 
-            let instance_count = draw.instance_count.unwrap_or(1);
-
             if let Some(ib_name) = &draw.index_buffer_name {
                 let (index_buffer, _, format) = self.pool.index_buffers.get(ib_name).unwrap();
                 let (_, index_count, _) = scene.raw_index_buffers.get(ib_name).unwrap();
@@ -908,12 +1182,16 @@ impl GpuEngine {
                 total_vertices += actual_index_count * instance_count;
             } else if bound_vb_count > 0 {
                 let actual_vertex_count = draw.vertex_count.unwrap_or(primary_vertex_count);
-                render_pass.draw(0..actual_vertex_count, 0..instance_count);
-                total_vertices += actual_vertex_count * instance_count;
+                if actual_vertex_count > 0 {
+                    render_pass.draw(0..actual_vertex_count, 0..instance_count);
+                    total_vertices += actual_vertex_count * instance_count;
+                }
             } else {
                 let actual_vertex_count = draw.vertex_count.unwrap_or(3);
-                render_pass.draw(0..actual_vertex_count, 0..instance_count);
-                total_vertices += actual_vertex_count * instance_count;
+                if actual_vertex_count > 0 {
+                    render_pass.draw(0..actual_vertex_count, 0..instance_count);
+                    total_vertices += actual_vertex_count * instance_count;
+                }
             }
         }
 
@@ -942,6 +1220,7 @@ impl GpuEngine {
             scene,
             pass,
             target_view,
+            None,
             None,
             target_format,
             &mut encoder,
@@ -975,7 +1254,7 @@ impl GpuEngine {
         target_format: wgpu::TextureFormat,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<u32, Box<dyn std::error::Error>> {
-        self.record_render_pass_internal(scene, pass, target_view, None, target_format, encoder)
+        self.record_render_pass_internal(scene, pass, target_view, None, None, target_format, encoder)
     }
 }
 

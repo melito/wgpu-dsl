@@ -67,31 +67,50 @@ impl GraphicsSynthesizer {
         emitter.emit_struct("VertexInput", input_fields);
 
         // 3. Synthesize VertexOutput Struct with @interpolate(flat) for integer fields
-        let mut vertex_output_fields: Vec<(String, &str, Option<usize>)> = vec![
-            ("@builtin(position) clip_pos".to_string(), "vec4<f32>", None),
+        let mut vertex_output_fields: Vec<(String, String, Option<usize>)> = vec![
+            ("@builtin(position) clip_pos".to_string(), "vec4<f32>".to_string(), None),
         ];
-        for layout in &vertex_layouts {
-            for attr in &layout.attributes {
-                let location_tag = if is_integral_wgsl_type(&attr.wgsl_type) {
-                    format!("@location({}) @interpolate(flat) {}", attr.location, attr.name)
+        if !pipeline.varyings.is_empty() {
+            for (loc, v) in pipeline.varyings.iter().enumerate() {
+                let wgsl_ty = v.data_type.wgsl_name();
+                let location_tag = if is_integral_wgsl_type(&wgsl_ty) {
+                    format!("@location({}) @interpolate(flat) {}", loc, v.name)
                 } else {
-                    format!("@location({}) {}", attr.location, attr.name)
+                    format!("@location({}) {}", loc, v.name)
                 };
-                vertex_output_fields.push((location_tag, attr.wgsl_type.as_str(), None));
+                vertex_output_fields.push((location_tag, wgsl_ty, None));
+            }
+        } else {
+            for layout in &vertex_layouts {
+                for attr in &layout.attributes {
+                    let location_tag = if is_integral_wgsl_type(&attr.wgsl_type) {
+                        format!("@location({}) @interpolate(flat) {}", attr.location, attr.name)
+                    } else {
+                        format!("@location({}) {}", attr.location, attr.name)
+                    };
+                    vertex_output_fields.push((location_tag, attr.wgsl_type.clone(), None));
+                }
             }
         }
         let output_fields: Vec<(&str, &str, Option<usize>)> = vertex_output_fields
             .iter()
-            .map(|(name, ty, align)| (name.as_str(), *ty, *align))
+            .map(|(name, ty, align)| (name.as_str(), ty.as_str(), *align))
             .collect();
         emitter.emit_struct("VertexOutput", output_fields);
+
+        // 3b. Emit optional shared WGSL helper functions/constants
+        if !pipeline.wgsl_helpers.trim().is_empty() {
+            emitter.emit_raw(&pipeline.wgsl_helpers);
+        }
 
         // 4. Synthesize Vertex Entry Point
         let mut vs_body = String::new();
         vs_body.push_str("var out: VertexOutput;\n");
-        for layout in &vertex_layouts {
-            for attr in &layout.attributes {
-                vs_body.push_str(&format!("out.{} = in.{};\n", attr.name, attr.name));
+        if pipeline.varyings.is_empty() {
+            for layout in &vertex_layouts {
+                for attr in &layout.attributes {
+                    vs_body.push_str(&format!("out.{} = in.{};\n", attr.name, attr.name));
+                }
             }
         }
         vs_body.push_str(pipeline.vertex_code.trim());
@@ -106,10 +125,14 @@ impl GraphicsSynthesizer {
         );
 
         // 5. Synthesize Fragment Entry Point
+        let mut fs_params: Vec<(&str, &str)> = vec![("in", "VertexOutput")];
+        if pipeline.fragment_front_facing {
+            fs_params.push(("@builtin(front_facing) front_facing", "bool"));
+        }
         emitter.emit_function(
             &["fragment"],
             "fs_main",
-            &[("in", "VertexOutput")],
+            &fs_params,
             Some("@location(0) vec4<f32>"),
             pipeline.fragment_code.trim(),
         );

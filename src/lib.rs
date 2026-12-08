@@ -11,7 +11,8 @@ pub mod types;
 pub use builder::{
     ComputePassBuilder, ComputePassHandle, ComputePipelineBuilder, ComputePipelineHandle,
     IndexBufferHandle, PassBuilder, PassHandle, PipelineBuilder, PipelineHandle, SamplerHandle,
-    SceneBuilder, StorageBufferHandle, TextureHandle, UniformHandle, VertexBufferHandle,
+    SceneBuilder, StorageBufferHandle, TextureArrayHandle, TextureHandle, UniformHandle,
+    VertexBufferHandle,
 };
 pub use color::{Color, Extent2D};
 pub use engine::{
@@ -32,8 +33,9 @@ pub use synthesizer::{
 };
 pub use types::{GpuScalarType, GpuType};
 
-// Re-export bytemuck and derive macros so users do not need bytemuck as an explicit dependency
+// Re-export bytemuck, wgpu, and derive macros so users do not need separate direct dependencies
 pub use bytemuck::{self, Pod, Zeroable};
+pub use wgpu;
 pub use wgpu_dsl_macros::{GpuData, GpuLayout};
 
 /// Common prelude module for single-line importing
