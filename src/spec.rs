@@ -143,6 +143,22 @@ pub struct DepthStencilSpec {
     pub format: DepthFormat,
     pub depth_write_enabled: bool,
     pub depth_compare: CompareFunction,
+    #[serde(default)]
+    pub bias_constant: i32,
+    #[serde(default)]
+    pub bias_slope_scale: f32,
+}
+
+impl DepthStencilSpec {
+    pub fn new(format: DepthFormat, depth_compare: CompareFunction, depth_write_enabled: bool) -> Self {
+        Self {
+            format,
+            depth_write_enabled,
+            depth_compare,
+            bias_constant: 0,
+            bias_slope_scale: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,6 +169,7 @@ pub struct DepthAttachmentSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlendMode {
+    None,
     Replace,
     Alpha,
     Add,
@@ -161,6 +178,7 @@ pub enum BlendMode {
 impl From<BlendMode> for Option<wgpu::BlendState> {
     fn from(b: BlendMode) -> Self {
         match b {
+            BlendMode::None => None,
             BlendMode::Replace => Some(wgpu::BlendState::REPLACE),
             BlendMode::Alpha => Some(wgpu::BlendState::ALPHA_BLENDING),
             BlendMode::Add => Some(wgpu::BlendState {
@@ -257,6 +275,10 @@ impl ResourceSpec {
     }
 }
 
+fn default_sample_count() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipelineSpec {
     pub name: HandleId,
@@ -264,6 +286,14 @@ pub struct PipelineSpec {
     pub blend_mode: BlendMode,
     pub cull_mode: Option<CullMode>,
     pub depth_stencil: Option<DepthStencilSpec>,
+    #[serde(default = "default_sample_count")]
+    pub sample_count: u32,
+    #[serde(default)]
+    pub varyings: Vec<FieldSpec>,
+    #[serde(default)]
+    pub wgsl_helpers: String,
+    #[serde(default)]
+    pub fragment_front_facing: bool,
     pub vertex_code: String,
     pub fragment_code: String,
     pub bound_resources: Vec<HandleId>,
@@ -356,6 +386,8 @@ pub struct PassSpec {
     pub name: HandleId,
     pub clear_color: Option<Color>,
     pub depth_attachment: Option<DepthAttachmentSpec>,
+    #[serde(default = "default_sample_count")]
+    pub sample_count: u32,
     pub draw_calls: Vec<DrawCallSpec>,
 }
 
@@ -392,7 +424,11 @@ impl SceneSpec {
     }
 
     pub fn add_pipeline(&mut self, pipe: PipelineSpec) {
-        self.pipelines.push(pipe);
+        if let Some(existing) = self.pipelines.iter_mut().find(|p| p.name == pipe.name) {
+            *existing = pipe;
+        } else {
+            self.pipelines.push(pipe);
+        }
     }
 
     pub fn add_compute_pipeline(&mut self, pipe: ComputePipelineSpec) {
@@ -400,7 +436,11 @@ impl SceneSpec {
     }
 
     pub fn add_pass(&mut self, pass: PassSpec) {
-        self.passes.push(pass);
+        if let Some(existing) = self.passes.iter_mut().find(|p| p.name == pass.name) {
+            *existing = pass;
+        } else {
+            self.passes.push(pass);
+        }
     }
 
     pub fn add_compute_pass(&mut self, pass: ComputePassSpec) {

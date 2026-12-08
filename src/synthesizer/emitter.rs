@@ -81,6 +81,12 @@ impl WgslEmitter {
         self.buffer.push_str("}\n\n");
     }
 
+    /// Appends raw WGSL helper functions or constants.
+    pub fn emit_raw(&mut self, raw: &str) {
+        self.buffer.push_str(raw.trim());
+        self.buffer.push_str("\n\n");
+    }
+
     /// Finalizes and consumes the emitter, returning the generated WGSL source code.
     pub fn finish(self) -> String {
         self.buffer

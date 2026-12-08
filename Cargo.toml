@@ -8,6 +8,7 @@ license = "Apache-2.0"
 [features]
 default = []
 remote = ["dep:wgpu-remote"]
+wasm = ["dep:web-sys", "dep:web-time"]
 
 [dependencies]
 wgpu-dsl-macros = { path = "wgpu-dsl-macros" }
@@ -20,15 +21,15 @@ futures = "0.3"
 
 # Optional/Default GPU execution backend
 wgpu = { version = "27", features = ["webgl"] }
-pollster = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Remote GPU execution over QUIC / iroh
-wgpu-remote = { path = "/home/melgray/code/wgpu-remote/crates/wgpu-remote", default-features = false, features = ["client", "quic", "wgpu-27"], optional = true }
-web-time = "1.1.0"
+wgpu-remote = { path = "../wgpu-remote/crates/wgpu-remote", default-features = false, features = ["client", "quic", "wgpu-27"], optional = true }
+web-time = { version = "1.1.0", optional = true }
+web-sys = { version = "0.3", features = ["HtmlCanvasElement"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
 wasm-bindgen-test = "0.3"
-snaptest = { path = "/home/melgray/code/snaptest/crates/snaptest" }
-snaptest-core = { path = "/home/melgray/code/snaptest/crates/snaptest-core" }
+snaptest = { path = "../snaptest/crates/snaptest" }
+snaptest-core = { path = "../snaptest/crates/snaptest-core" }

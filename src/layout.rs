@@ -251,9 +251,9 @@ pub fn type_to_gpu_type<T: 'static>() -> GpuType {
         GpuType::Vec3(GpuScalarType::U32)
     } else if type_id == std::any::TypeId::of::<[u32; 4]>() {
         GpuType::Vec4(GpuScalarType::U32)
-    } else if type_id == std::any::TypeId::of::<[f32; 9]>() {
+    } else if type_id == std::any::TypeId::of::<[f32; 9]>() || type_id == std::any::TypeId::of::<[[f32; 3]; 3]>() {
         GpuType::Mat3x3
-    } else if type_id == std::any::TypeId::of::<[f32; 16]>() {
+    } else if type_id == std::any::TypeId::of::<[f32; 16]>() || type_id == std::any::TypeId::of::<[[f32; 4]; 4]>() {
         GpuType::Mat4x4
     } else if type_id == std::any::TypeId::of::<bool>() {
         GpuType::Scalar(GpuScalarType::Bool)

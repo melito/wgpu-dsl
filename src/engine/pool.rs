@@ -6,7 +6,7 @@ use crate::synthesizer::{BindingKind, SynthesizedBinding};
 /// Zero-lock unified GPU resource cache and allocation pool.
 #[derive(Default)]
 pub struct GpuResourcePool {
-    pub pipelines: HashMap<(HandleId, wgpu::TextureFormat), CompiledPipeline>,
+    pub pipelines: HashMap<(HandleId, wgpu::TextureFormat, u32), CompiledPipeline>,
     pub compute_pipelines: HashMap<HandleId, CompiledComputePipeline>,
     pub bind_groups: HashMap<HandleId, wgpu::BindGroup>,
     pub uniform_buffers: HashMap<HandleId, wgpu::Buffer>,
@@ -20,6 +20,11 @@ pub struct GpuResourcePool {
 impl GpuResourcePool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Drops cached bind groups so pipelines rebind any recreated textures or resized buffers.
+    pub fn invalidate_bind_groups(&mut self) {
+        self.bind_groups.clear();
     }
 
     /// Clears all cached GPU pipelines, buffers, and descriptor sets.

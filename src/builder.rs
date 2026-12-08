@@ -345,6 +345,27 @@ impl SceneBuilder {
         }
     }
 
+    /// Replace a 2D texture's dimensions and pixel contents in place.
+    pub fn replace_texture_2d(
+        &mut self,
+        handle: &mut TextureHandle,
+        width: u32,
+        height: u32,
+        rgba_data: &[u8],
+    ) {
+        handle.width = width;
+        handle.height = height;
+        self.raw_textures.insert(Arc::clone(&handle.name), (rgba_data.to_vec(), width, height));
+
+        if let Some(res) = self.spec.resources.iter_mut().find(|r| r.name() == handle.name.as_ref()) {
+            if let ResourceSpec::Texture2D { width: w, height: h, data, .. } = res {
+                *w = width;
+                *h = height;
+                *data = rgba_data.to_vec();
+            }
+        }
+    }
+
     pub fn sampler_linear(&mut self, name: impl AsRef<str>) -> SamplerHandle {
         let id = make_id(name);
         self.spec.add_resource(ResourceSpec::Sampler {
@@ -480,6 +501,10 @@ impl SceneBuilder {
             blend_mode: BlendMode::Replace,
             cull_mode: None,
             depth_stencil: None,
+            sample_count: 1,
+            varyings: Vec::new(),
+            wgsl_helpers: String::new(),
+            fragment_front_facing: false,
             vertex_code: String::new(),
             fragment_code: String::new(),
             bound_resources: Vec::new(),
@@ -502,6 +527,7 @@ impl SceneBuilder {
             name: make_id(name),
             clear_color: None,
             depth_attachment: None,
+            sample_count: 1,
             draw_calls: Vec::new(),
         }
     }
@@ -522,6 +548,10 @@ pub struct PipelineBuilder<'a> {
     blend_mode: BlendMode,
     cull_mode: Option<CullMode>,
     depth_stencil: Option<DepthStencilSpec>,
+    sample_count: u32,
+    varyings: Vec<crate::spec::FieldSpec>,
+    wgsl_helpers: String,
+    fragment_front_facing: bool,
     vertex_code: String,
     fragment_code: String,
     bound_resources: Vec<HandleId>,
@@ -543,13 +573,19 @@ impl<'a> PipelineBuilder<'a> {
         self
     }
 
+    pub fn sample_count(mut self, sample_count: u32) -> Self {
+        assert!(sample_count >= 1, "sample_count must be >= 1");
+        self.sample_count = sample_count;
+        self
+    }
+
     pub fn depth_test(mut self, enabled: bool) -> Self {
         if enabled {
-            self.depth_stencil = Some(DepthStencilSpec {
-                format: DepthFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: CompareFunction::Less,
-            });
+            self.depth_stencil = Some(DepthStencilSpec::new(
+                DepthFormat::Depth32Float,
+                CompareFunction::Less,
+                true,
+            ));
         } else {
             self.depth_stencil = None;
         }
@@ -562,11 +598,41 @@ impl<'a> PipelineBuilder<'a> {
         compare: CompareFunction,
         write_enabled: bool,
     ) -> Self {
-        self.depth_stencil = Some(DepthStencilSpec {
-            format,
-            depth_write_enabled: write_enabled,
-            depth_compare: compare,
-        });
+        self.depth_stencil = Some(DepthStencilSpec::new(format, compare, write_enabled));
+        self
+    }
+
+    pub fn depth_bias(mut self, constant: i32, slope_scale: f32) -> Self {
+        if let Some(ref mut ds) = self.depth_stencil {
+            ds.bias_constant = constant;
+            ds.bias_slope_scale = slope_scale;
+        } else {
+            self.depth_stencil = Some(DepthStencilSpec {
+                format: DepthFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: CompareFunction::LessEqual,
+                bias_constant: constant,
+                bias_slope_scale: slope_scale,
+            });
+        }
+        self
+    }
+
+    /// Declare an explicit `VertexOutput` varying field (disabling automatic 1:1 `VertexInput` passthrough).
+    pub fn varying(mut self, name: impl Into<String>, data_type: crate::types::GpuType) -> Self {
+        self.varyings.push(crate::spec::FieldSpec::new(name, data_type));
+        self
+    }
+
+    /// Attach WGSL helper functions/constants emitted before `vs_main` and `fs_main`.
+    pub fn wgsl_helpers(mut self, helpers: impl Into<String>) -> Self {
+        self.wgsl_helpers = helpers.into();
+        self
+    }
+
+    /// Expose `@builtin(front_facing) front_facing: bool` in the fragment shader.
+    pub fn front_facing(mut self, enabled: bool) -> Self {
+        self.fragment_front_facing = enabled;
         self
     }
 
@@ -613,6 +679,10 @@ impl<'a> PipelineBuilder<'a> {
             blend_mode: self.blend_mode,
             cull_mode: self.cull_mode,
             depth_stencil: self.depth_stencil,
+            sample_count: self.sample_count,
+            varyings: self.varyings,
+            wgsl_helpers: self.wgsl_helpers,
+            fragment_front_facing: self.fragment_front_facing,
             vertex_code: self.vertex_code,
             fragment_code: self.fragment_code,
             bound_resources: self.bound_resources,
@@ -667,6 +737,7 @@ pub struct PassBuilder<'a> {
     name: HandleId,
     clear_color: Option<Color>,
     depth_attachment: Option<DepthAttachmentSpec>,
+    sample_count: u32,
     draw_calls: Vec<DrawCallSpec>,
 }
 
@@ -681,6 +752,12 @@ impl<'a> PassBuilder<'a> {
             format,
             clear_depth: Some(clear_depth),
         });
+        self
+    }
+
+    pub fn sample_count(mut self, sample_count: u32) -> Self {
+        assert!(sample_count >= 1, "sample_count must be >= 1");
+        self.sample_count = sample_count;
         self
     }
 
@@ -759,6 +836,7 @@ impl<'a> PassBuilder<'a> {
             name: self.name,
             clear_color: self.clear_color,
             depth_attachment: self.depth_attachment,
+            sample_count: self.sample_count,
             draw_calls: self.draw_calls,
         });
         handle

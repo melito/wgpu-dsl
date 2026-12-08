@@ -13,6 +13,7 @@ pub struct AdapterInfo {
 
 impl AdapterInfo {
     /// Discovers and lists all physical GPUs / graphics adapters detected on the system.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn list_adapters() -> Vec<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),

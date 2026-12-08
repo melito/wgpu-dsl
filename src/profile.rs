@@ -1,4 +1,4 @@
-use web_time::Duration;
+use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 /// Comprehensive performance profiling report for GPU operations.
