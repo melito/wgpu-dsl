@@ -8,7 +8,7 @@ use crate::spec::{
     make_id, AddressMode, BlendMode, CompareFunction, ComputeDispatchSpec, ComputePassSpec,
     ComputePipelineSpec, CullMode, DepthAttachmentSpec, DepthFormat, DepthStencilSpec,
     DrawCallSpec, FilterMode, HandleId, IndexFormat, PassSpec, PipelineSpec, ResourceSpec,
-    SceneSpec, StepMode, Topology,
+    SceneSpec, StencilSpec, StepMode, Topology,
 };
 
 /// Typed handle to a bound GPU Uniform resource.
@@ -538,6 +538,7 @@ impl SceneBuilder {
             name: make_id(name),
             topology: Topology::TriangleList,
             blend_mode: BlendMode::Replace,
+            color_writes: true,
             cull_mode: None,
             depth_stencil: None,
             sample_count: 1,
@@ -585,6 +586,7 @@ pub struct PipelineBuilder<'a> {
     name: HandleId,
     topology: Topology,
     blend_mode: BlendMode,
+    color_writes: bool,
     cull_mode: Option<CullMode>,
     depth_stencil: Option<DepthStencilSpec>,
     sample_count: u32,
@@ -604,6 +606,13 @@ impl<'a> PipelineBuilder<'a> {
 
     pub fn blend(mut self, blend: BlendMode) -> Self {
         self.blend_mode = blend;
+        self
+    }
+
+    /// Enable or disable color target writes (`false` maps to `wgpu::ColorWrites::EMPTY`,
+    /// useful for stencil-only or depth-only passes).
+    pub fn color_writes(mut self, enabled: bool) -> Self {
+        self.color_writes = enabled;
         self
     }
 
@@ -637,7 +646,32 @@ impl<'a> PipelineBuilder<'a> {
         compare: CompareFunction,
         write_enabled: bool,
     ) -> Self {
-        self.depth_stencil = Some(DepthStencilSpec::new(format, compare, write_enabled));
+        let prev_stencil = self.depth_stencil.as_ref().map(|ds| ds.stencil).unwrap_or_default();
+        let prev_bias = self.depth_stencil.as_ref().map(|ds| (ds.bias_constant, ds.bias_slope_scale));
+        let mut spec = DepthStencilSpec::new(format, compare, write_enabled);
+        spec.stencil = prev_stencil;
+        if let Some((c, s)) = prev_bias {
+            spec.bias_constant = c;
+            spec.bias_slope_scale = s;
+        }
+        self.depth_stencil = Some(spec);
+        self
+    }
+
+    /// Configure front/back stencil test & operations on this pipeline's depth-stencil state.
+    /// If `depth_stencil` was not yet configured, initializes it with `Depth24PlusStencil8`.
+    pub fn stencil(mut self, stencil: StencilSpec) -> Self {
+        if let Some(ref mut ds) = self.depth_stencil {
+            ds.stencil = stencil;
+        } else {
+            let mut spec = DepthStencilSpec::new(
+                DepthFormat::Depth24PlusStencil8,
+                CompareFunction::Always,
+                false,
+            );
+            spec.stencil = stencil;
+            self.depth_stencil = Some(spec);
+        }
         self
     }
 
@@ -650,6 +684,7 @@ impl<'a> PipelineBuilder<'a> {
                 format: DepthFormat::Depth32Float,
                 depth_write_enabled: true,
                 depth_compare: CompareFunction::LessEqual,
+                stencil: StencilSpec::default(),
                 bias_constant: constant,
                 bias_slope_scale: slope_scale,
             });
@@ -721,6 +756,7 @@ impl<'a> PipelineBuilder<'a> {
             name: self.name,
             topology: self.topology,
             blend_mode: self.blend_mode,
+            color_writes: self.color_writes,
             cull_mode: self.cull_mode,
             depth_stencil: self.depth_stencil,
             sample_count: self.sample_count,
@@ -795,6 +831,25 @@ impl<'a> PassBuilder<'a> {
         self.depth_attachment = Some(DepthAttachmentSpec {
             format,
             clear_depth: Some(clear_depth),
+            clear_stencil: if format.has_stencil() { Some(0) } else { None },
+        });
+        self
+    }
+
+    pub fn depth_stencil_attachment(
+        mut self,
+        format: DepthFormat,
+        clear_depth: f32,
+        clear_stencil: u32,
+    ) -> Self {
+        self.depth_attachment = Some(DepthAttachmentSpec {
+            format,
+            clear_depth: Some(clear_depth),
+            clear_stencil: if format.has_stencil() {
+                Some(clear_stencil)
+            } else {
+                None
+            },
         });
         self
     }

@@ -525,13 +525,19 @@ impl GpuEngine {
                 format: ds.format.into(),
                 depth_write_enabled: ds.depth_write_enabled,
                 depth_compare: ds.depth_compare.into(),
-                stencil: wgpu::StencilState::default(),
+                stencil: ds.stencil.into(),
                 bias: wgpu::DepthBiasState {
                     constant: ds.bias_constant,
                     slope_scale: ds.bias_slope_scale,
                     clamp: 0.0,
                 },
             });
+
+            let write_mask = if pipeline.color_writes {
+                wgpu::ColorWrites::ALL
+            } else {
+                wgpu::ColorWrites::empty()
+            };
 
             let render_pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(pipeline.name.as_ref()),
@@ -547,8 +553,12 @@ impl GpuEngine {
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target_format,
-                        blend: pipeline.blend_mode.into(),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        blend: if pipeline.color_writes {
+                            pipeline.blend_mode.into()
+                        } else {
+                            None
+                        },
+                        write_mask,
                     })],
                     compilation_options: Default::default(),
                 }),
@@ -1082,14 +1092,24 @@ impl GpuEngine {
         };
 
         let depth_attachment = depth_view.map(|view| {
-            let clear_val = pass.depth_attachment.as_ref().and_then(|d| d.clear_depth).unwrap_or(1.0);
+            let depth_spec = pass.depth_attachment.as_ref();
+            let clear_val = depth_spec.and_then(|d| d.clear_depth).unwrap_or(1.0);
+            let stencil_ops = if depth_spec.is_some_and(|d| d.format.has_stencil()) {
+                let clear_stencil = depth_spec.and_then(|d| d.clear_stencil).unwrap_or(0);
+                Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear_stencil),
+                    store: wgpu::StoreOp::Discard,
+                })
+            } else {
+                None
+            };
             wgpu::RenderPassDepthStencilAttachment {
                 view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(clear_val),
                     store: wgpu::StoreOp::Discard,
                 }),
-                stencil_ops: None,
+                stencil_ops,
             }
         });
 
@@ -1133,6 +1153,15 @@ impl GpuEngine {
             }
 
             render_pass.set_pipeline(&compiled.render_pipeline);
+            if let Some(stencil_ref) = draw.stencil_reference {
+                render_pass.set_stencil_reference(stencil_ref);
+            } else if pipeline_spec
+                .depth_stencil
+                .as_ref()
+                .is_some_and(|ds| ds.format.has_stencil())
+            {
+                render_pass.set_stencil_reference(0);
+            }
             if let Some(bg) = bind_group {
                 render_pass.set_bind_group(0, bg, &[]);
             }

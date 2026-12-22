@@ -101,6 +101,14 @@ pub enum DepthFormat {
     Depth24PlusStencil8,
 }
 
+impl DepthFormat {
+    /// Returns `true` when this depth format includes a stencil aspect (e.g. `Depth24PlusStencil8`).
+    #[inline]
+    pub const fn has_stencil(self) -> bool {
+        matches!(self, DepthFormat::Depth24PlusStencil8)
+    }
+}
+
 impl From<DepthFormat> for wgpu::TextureFormat {
     fn from(d: DepthFormat) -> Self {
         match d {
@@ -138,11 +146,118 @@ impl From<CompareFunction> for wgpu::CompareFunction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StencilOperation {
+    Keep,
+    Zero,
+    Replace,
+    Invert,
+    IncrementClamp,
+    DecrementClamp,
+    IncrementWrap,
+    DecrementWrap,
+}
+
+impl From<StencilOperation> for wgpu::StencilOperation {
+    fn from(op: StencilOperation) -> Self {
+        match op {
+            StencilOperation::Keep => wgpu::StencilOperation::Keep,
+            StencilOperation::Zero => wgpu::StencilOperation::Zero,
+            StencilOperation::Replace => wgpu::StencilOperation::Replace,
+            StencilOperation::Invert => wgpu::StencilOperation::Invert,
+            StencilOperation::IncrementClamp => wgpu::StencilOperation::IncrementClamp,
+            StencilOperation::DecrementClamp => wgpu::StencilOperation::DecrementClamp,
+            StencilOperation::IncrementWrap => wgpu::StencilOperation::IncrementWrap,
+            StencilOperation::DecrementWrap => wgpu::StencilOperation::DecrementWrap,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StencilFaceSpec {
+    pub compare: CompareFunction,
+    pub fail_op: StencilOperation,
+    pub depth_fail_op: StencilOperation,
+    pub pass_op: StencilOperation,
+}
+
+impl StencilFaceSpec {
+    pub const IGNORE: Self = Self {
+        compare: CompareFunction::Always,
+        fail_op: StencilOperation::Keep,
+        depth_fail_op: StencilOperation::Keep,
+        pass_op: StencilOperation::Keep,
+    };
+
+    pub const fn new(
+        compare: CompareFunction,
+        fail_op: StencilOperation,
+        depth_fail_op: StencilOperation,
+        pass_op: StencilOperation,
+    ) -> Self {
+        Self {
+            compare,
+            fail_op,
+            depth_fail_op,
+            pass_op,
+        }
+    }
+}
+
+impl Default for StencilFaceSpec {
+    fn default() -> Self {
+        Self::IGNORE
+    }
+}
+
+impl From<StencilFaceSpec> for wgpu::StencilFaceState {
+    fn from(s: StencilFaceSpec) -> Self {
+        wgpu::StencilFaceState {
+            compare: s.compare.into(),
+            fail_op: s.fail_op.into(),
+            depth_fail_op: s.depth_fail_op.into(),
+            pass_op: s.pass_op.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StencilSpec {
+    pub front: StencilFaceSpec,
+    pub back: StencilFaceSpec,
+    pub read_mask: u32,
+    pub write_mask: u32,
+}
+
+impl Default for StencilSpec {
+    fn default() -> Self {
+        Self {
+            front: StencilFaceSpec::IGNORE,
+            back: StencilFaceSpec::IGNORE,
+            read_mask: 0,
+            write_mask: 0,
+        }
+    }
+}
+
+impl From<StencilSpec> for wgpu::StencilState {
+    fn from(s: StencilSpec) -> Self {
+        wgpu::StencilState {
+            front: s.front.into(),
+            back: s.back.into(),
+            read_mask: s.read_mask,
+            write_mask: s.write_mask,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DepthStencilSpec {
     pub format: DepthFormat,
     pub depth_write_enabled: bool,
     pub depth_compare: CompareFunction,
+    #[serde(default)]
+    pub stencil: StencilSpec,
     #[serde(default)]
     pub bias_constant: i32,
     #[serde(default)]
@@ -155,6 +270,7 @@ impl DepthStencilSpec {
             format,
             depth_write_enabled,
             depth_compare,
+            stencil: StencilSpec::default(),
             bias_constant: 0,
             bias_slope_scale: 0.0,
         }
@@ -165,6 +281,8 @@ impl DepthStencilSpec {
 pub struct DepthAttachmentSpec {
     pub format: DepthFormat,
     pub clear_depth: Option<f32>,
+    #[serde(default)]
+    pub clear_stencil: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,11 +406,17 @@ fn default_sample_count() -> u32 {
     1
 }
 
+fn default_color_writes() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PipelineSpec {
     pub name: HandleId,
     pub topology: Topology,
     pub blend_mode: BlendMode,
+    #[serde(default = "default_color_writes")]
+    pub color_writes: bool,
     pub cull_mode: Option<CullMode>,
     pub depth_stencil: Option<DepthStencilSpec>,
     #[serde(default = "default_sample_count")]
@@ -340,6 +464,8 @@ pub struct DrawCallSpec {
     pub vertex_count: Option<u32>,
     pub index_count: Option<u32>,
     pub instance_count: Option<u32>,
+    #[serde(default)]
+    pub stencil_reference: Option<u32>,
 }
 
 impl DrawCallSpec {
@@ -353,6 +479,7 @@ impl DrawCallSpec {
             vertex_count: None,
             index_count: None,
             instance_count: None,
+            stencil_reference: None,
         }
     }
 
@@ -380,6 +507,12 @@ impl DrawCallSpec {
     #[inline]
     pub fn vertices(mut self, count: u32) -> Self {
         self.vertex_count = Some(count);
+        self
+    }
+
+    #[inline]
+    pub fn stencil_reference(mut self, reference: u32) -> Self {
+        self.stencil_reference = Some(reference);
         self
     }
 }

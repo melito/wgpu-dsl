@@ -24,7 +24,7 @@ pub use spec::{
     AddressMode, BlendMode, CompareFunction, ComputeDispatchSpec, ComputePassSpec,
     ComputePipelineSpec, CullMode, DepthAttachmentSpec, DepthFormat, DepthStencilSpec,
     DrawCallSpec, FieldSpec, FilterMode, HandleId, IndexFormat, PassSpec, PipelineSpec, ResourceSpec,
-    SceneSpec, StepMode, Topology,
+    SceneSpec, StencilFaceSpec, StencilOperation, StencilSpec, StepMode, Topology,
 };
 pub use surface::SurfaceTarget;
 pub use synthesizer::{
@@ -47,7 +47,7 @@ pub mod prelude {
     pub use crate::profile::ProfileReport;
     pub use crate::spec::{
         AddressMode, BlendMode, CompareFunction, CullMode, DepthFormat, FilterMode, IndexFormat,
-        StepMode, Topology,
+        StencilFaceSpec, StencilOperation, StencilSpec, StepMode, Topology,
     };
     pub use crate::surface::SurfaceTarget;
     pub use crate::types::{GpuScalarType, GpuType};

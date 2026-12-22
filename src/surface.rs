@@ -266,11 +266,13 @@ impl<'a> SurfaceTarget<'a> {
 
         // Ensure depth texture exists if any pass requests a depth attachment
         if let Some(depth_spec) = passes.iter().find_map(|p| p.depth_attachment.as_ref()) {
+            let desired_format: wgpu::TextureFormat = depth_spec.format.into();
             let needs_recreate = match &self.depth_texture {
                 Some((tex, _, sc)) => {
                     tex.width() != self.config.width
                         || tex.height() != self.config.height
                         || *sc != sample_count
+                        || tex.format() != desired_format
                 }
                 None => true,
             };
