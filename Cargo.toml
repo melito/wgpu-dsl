@@ -1,6 +1,6 @@
 [package]
 name = "wgpu-dsl"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A declarative domain-specific language and compiler for WebGPU pipelines, dual-sided variables, and render passes."
 license = "Apache-2.0"
