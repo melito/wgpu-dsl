@@ -1,5 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_RESOURCE_REV: AtomicU64 = AtomicU64::new(1);
 use bytemuck::Pod;
 
 use crate::color::Color;
@@ -158,6 +161,7 @@ pub struct SceneBuilder {
     pub raw_index_buffers: HashMap<HandleId, (Vec<u8>, u32, IndexFormat)>,
     pub raw_textures: HashMap<HandleId, (Vec<u8>, u32, u32)>,
     pub raw_storage_buffers: HashMap<HandleId, Vec<u8>>,
+    resource_revs: HashMap<HandleId, u64>,
 }
 
 impl SceneBuilder {
@@ -168,7 +172,19 @@ impl SceneBuilder {
             raw_index_buffers: HashMap::new(),
             raw_textures: HashMap::new(),
             raw_storage_buffers: HashMap::new(),
+            resource_revs: HashMap::new(),
         }
+    }
+
+    fn bump_rev(&mut self, id: &HandleId) -> u64 {
+        let rev = NEXT_RESOURCE_REV.fetch_add(1, Ordering::Relaxed);
+        self.resource_revs.insert(Arc::clone(id), rev);
+        rev
+    }
+
+    /// Monotonic revision counter for a named resource (0 if never registered via builder methods).
+    pub fn resource_rev(&self, name: &HandleId) -> u64 {
+        self.resource_revs.get(name).copied().unwrap_or(0)
     }
 
     pub fn uniform<T: Pod + GpuLayout>(&mut self, name: impl AsRef<str>, data: &T) -> UniformHandle {
@@ -181,17 +197,23 @@ impl SceneBuilder {
             fields: T::fields(),
             data: bytes,
         });
+        self.bump_rev(&id);
 
         UniformHandle { name: id, byte_size }
     }
 
     pub fn update_uniform<T: Pod + GpuLayout>(&mut self, handle: &UniformHandle, data: &T) {
-        let bytes = bytemuck::bytes_of(data).to_vec();
+        let bytes = bytemuck::bytes_of(data);
         if let Some(res) = self.spec.resources.iter_mut().find(|r| r.name() == handle.name.as_ref()) {
             if let ResourceSpec::Uniform { data: d, .. } = res {
-                *d = bytes;
+                if d.len() == bytes.len() {
+                    d.copy_from_slice(bytes);
+                } else {
+                    *d = bytes.to_vec();
+                }
             }
         }
+        self.bump_rev(&handle.name);
     }
 
     pub fn vertex_buffer<T: Pod + GpuLayout>(&mut self, name: impl AsRef<str>, data: &[T]) -> VertexBufferHandle {
@@ -201,6 +223,7 @@ impl SceneBuilder {
         let byte_size = bytes.len();
 
         self.raw_vertex_buffers.insert(Arc::clone(&id), (bytes.to_vec(), vertex_count, StepMode::Vertex));
+        self.bump_rev(&id);
 
         self.spec.add_resource(ResourceSpec::VertexBuffer {
             name: Arc::clone(&id),
@@ -223,6 +246,7 @@ impl SceneBuilder {
         let byte_size = bytes.len();
 
         self.raw_vertex_buffers.insert(Arc::clone(&id), (bytes.to_vec(), vertex_count, StepMode::Instance));
+        self.bump_rev(&id);
 
         self.spec.add_resource(ResourceSpec::VertexBuffer {
             name: Arc::clone(&id),
@@ -244,7 +268,19 @@ impl SceneBuilder {
         handle.vertex_count = vertex_count;
         handle.byte_size = bytes.len();
 
-        self.raw_vertex_buffers.insert(Arc::clone(&handle.name), (bytes.to_vec(), vertex_count, handle.step_mode));
+        if let Some((buf, vc, sm)) = self.raw_vertex_buffers.get_mut(&handle.name) {
+            if buf.capacity() >= bytes.len() && buf.capacity() <= bytes.len().saturating_mul(2).max(4096) {
+                buf.clear();
+                buf.extend_from_slice(bytes);
+            } else {
+                *buf = bytes.to_vec();
+            }
+            *vc = vertex_count;
+            *sm = handle.step_mode;
+        } else {
+            self.raw_vertex_buffers.insert(Arc::clone(&handle.name), (bytes.to_vec(), vertex_count, handle.step_mode));
+        }
+        self.bump_rev(&handle.name);
     }
 
     pub fn index_buffer_u16(&mut self, name: impl AsRef<str>, indices: &[u16]) -> IndexBufferHandle {
@@ -254,6 +290,7 @@ impl SceneBuilder {
         let byte_size = bytes.len();
 
         self.raw_index_buffers.insert(Arc::clone(&id), (bytes.to_vec(), index_count, IndexFormat::Uint16));
+        self.bump_rev(&id);
 
         self.spec.add_resource(ResourceSpec::IndexBuffer {
             name: Arc::clone(&id),
@@ -276,6 +313,7 @@ impl SceneBuilder {
         let byte_size = bytes.len();
 
         self.raw_index_buffers.insert(Arc::clone(&id), (bytes.to_vec(), index_count, IndexFormat::Uint32));
+        self.bump_rev(&id);
 
         self.spec.add_resource(ResourceSpec::IndexBuffer {
             name: Arc::clone(&id),
@@ -297,13 +335,25 @@ impl SceneBuilder {
         handle.index_count = index_count;
         handle.byte_size = bytes.len();
 
-        self.raw_index_buffers.insert(Arc::clone(&handle.name), (bytes.to_vec(), index_count, IndexFormat::Uint16));
+        if let Some((buf, ic, fmt)) = self.raw_index_buffers.get_mut(&handle.name) {
+            if buf.capacity() >= bytes.len() && buf.capacity() <= bytes.len().saturating_mul(2).max(4096) {
+                buf.clear();
+                buf.extend_from_slice(bytes);
+            } else {
+                *buf = bytes.to_vec();
+            }
+            *ic = index_count;
+            *fmt = IndexFormat::Uint16;
+        } else {
+            self.raw_index_buffers.insert(Arc::clone(&handle.name), (bytes.to_vec(), index_count, IndexFormat::Uint16));
+        }
 
         if let Some(res) = self.spec.resources.iter_mut().find(|r| r.name() == handle.name.as_ref()) {
             if let ResourceSpec::IndexBuffer { index_count: count, .. } = res {
                 *count = index_count;
             }
         }
+        self.bump_rev(&handle.name);
     }
 
     pub fn update_index_buffer_u32(&mut self, handle: &mut IndexBufferHandle, indices: &[u32]) {
@@ -312,13 +362,25 @@ impl SceneBuilder {
         handle.index_count = index_count;
         handle.byte_size = bytes.len();
 
-        self.raw_index_buffers.insert(Arc::clone(&handle.name), (bytes.to_vec(), index_count, IndexFormat::Uint32));
+        if let Some((buf, ic, fmt)) = self.raw_index_buffers.get_mut(&handle.name) {
+            if buf.capacity() >= bytes.len() && buf.capacity() <= bytes.len().saturating_mul(2).max(4096) {
+                buf.clear();
+                buf.extend_from_slice(bytes);
+            } else {
+                *buf = bytes.to_vec();
+            }
+            *ic = index_count;
+            *fmt = IndexFormat::Uint32;
+        } else {
+            self.raw_index_buffers.insert(Arc::clone(&handle.name), (bytes.to_vec(), index_count, IndexFormat::Uint32));
+        }
 
         if let Some(res) = self.spec.resources.iter_mut().find(|r| r.name() == handle.name.as_ref()) {
             if let ResourceSpec::IndexBuffer { index_count: count, .. } = res {
                 *count = index_count;
             }
         }
+        self.bump_rev(&handle.name);
     }
 
     pub fn texture_2d(
@@ -329,7 +391,6 @@ impl SceneBuilder {
         rgba_data: &[u8],
     ) -> TextureHandle {
         let id = make_id(name);
-        self.raw_textures.insert(Arc::clone(&id), (rgba_data.to_vec(), width, height));
 
         self.spec.add_resource(ResourceSpec::Texture2D {
             name: Arc::clone(&id),
@@ -337,6 +398,7 @@ impl SceneBuilder {
             height,
             data: rgba_data.to_vec(),
         });
+        self.bump_rev(&id);
 
         TextureHandle {
             name: id,
@@ -375,13 +437,16 @@ impl SceneBuilder {
     }
 
     pub fn update_texture_2d(&mut self, handle: &TextureHandle, rgba_data: &[u8]) {
-        self.raw_textures.insert(Arc::clone(&handle.name), (rgba_data.to_vec(), handle.width, handle.height));
-
         if let Some(res) = self.spec.resources.iter_mut().find(|r| r.name() == handle.name.as_ref()) {
             if let ResourceSpec::Texture2D { data, .. } = res {
-                *data = rgba_data.to_vec();
+                if data.len() == rgba_data.len() {
+                    data.copy_from_slice(rgba_data);
+                } else {
+                    *data = rgba_data.to_vec();
+                }
             }
         }
+        self.bump_rev(&handle.name);
     }
 
     /// Replace a 2D texture's dimensions and pixel contents in place.
@@ -394,15 +459,19 @@ impl SceneBuilder {
     ) {
         handle.width = width;
         handle.height = height;
-        self.raw_textures.insert(Arc::clone(&handle.name), (rgba_data.to_vec(), width, height));
 
         if let Some(res) = self.spec.resources.iter_mut().find(|r| r.name() == handle.name.as_ref()) {
             if let ResourceSpec::Texture2D { width: w, height: h, data, .. } = res {
                 *w = width;
                 *h = height;
-                *data = rgba_data.to_vec();
+                if data.len() == rgba_data.len() {
+                    data.copy_from_slice(rgba_data);
+                } else {
+                    *data = rgba_data.to_vec();
+                }
             }
         }
+        self.bump_rev(&handle.name);
     }
 
     pub fn sampler_linear(&mut self, name: impl AsRef<str>) -> SamplerHandle {
@@ -472,6 +541,7 @@ impl SceneBuilder {
         });
 
         self.raw_storage_buffers.insert(Arc::clone(&id), bytes.clone());
+        self.bump_rev(&id);
 
         StorageBufferHandle {
             name: id,
@@ -501,6 +571,7 @@ impl SceneBuilder {
                 *data = bytes;
             }
         }
+        self.bump_rev(&handle.name);
     }
 
     pub fn empty_storage_buffer<T: Pod + GpuLayout>(
@@ -522,6 +593,7 @@ impl SceneBuilder {
         });
 
         self.raw_storage_buffers.insert(Arc::clone(&id), bytes.clone());
+        self.bump_rev(&id);
 
         StorageBufferHandle {
             name: id,
@@ -984,11 +1056,43 @@ impl SceneBuilder {
             step_mode,
         });
         self.raw_vertex_buffers.insert(Arc::clone(&id), (bytes.to_vec(), vertex_count, step_mode));
+        self.bump_rev(&id);
         VertexBufferHandle {
             name: id,
             vertex_count,
             byte_size: bytes.len(),
             step_mode,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texture_2d_does_not_duplicate_pixels_and_tracks_revisions() {
+        let mut scene = SceneBuilder::new("rev_test");
+        let mut tex = scene.texture_2d("albedo", 2, 2, &[255u8; 16]);
+        assert!(scene.raw_textures.is_empty(), "raw_textures must not hold a duplicate copy");
+        let r1 = scene.resource_rev(&tex.name);
+        assert!(r1 > 0);
+
+        scene.update_texture_2d(&tex, &[128u8; 16]);
+        assert!(scene.raw_textures.is_empty());
+        let r2 = scene.resource_rev(&tex.name);
+        assert!(r2 > r1);
+
+        scene.replace_texture_2d(&mut tex, 4, 4, &[64u8; 64]);
+        assert!(scene.raw_textures.is_empty());
+        assert_eq!((tex.width, tex.height), (4, 4));
+        let r3 = scene.resource_rev(&tex.name);
+        assert!(r3 > r2);
+
+        let mut ib = scene.index_buffer_u32("ib", &[0, 1, 2]);
+        let ir1 = scene.resource_rev(&ib.name);
+        scene.update_index_buffer_u32(&mut ib, &[0, 1, 2, 2, 3, 0]);
+        let ir2 = scene.resource_rev(&ib.name);
+        assert!(ir2 > ir1);
     }
 }

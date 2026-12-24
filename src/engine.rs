@@ -166,6 +166,24 @@ impl GpuEngine {
 
     /// Gets or creates a cached GPU Uniform buffer, uploading data via zero-alloc DMA if changed.
     pub fn upload_uniform_buffer(&mut self, name: &HandleId, data: &[u8]) {
+        self.pool.uploaded_revs.remove(name);
+        self.upload_uniform_buffer_inner(name, data);
+    }
+
+    fn upload_uniform_buffer_if_dirty(&mut self, name: &HandleId, data: &[u8], rev: u64) {
+        if rev != 0
+            && self.pool.uniform_buffers.contains_key(name)
+            && self.pool.uploaded_revs.get(name) == Some(&rev)
+        {
+            return;
+        }
+        self.upload_uniform_buffer_inner(name, data);
+        if rev != 0 {
+            self.pool.uploaded_revs.insert(Arc::clone(name), rev);
+        }
+    }
+
+    fn upload_uniform_buffer_inner(&mut self, name: &HandleId, data: &[u8]) {
         let mut padded = data.to_vec();
         let rem = padded.len() % 16;
         if rem != 0 || padded.is_empty() {
@@ -188,6 +206,24 @@ impl GpuEngine {
 
     /// Gets or creates a cached GPU Vertex buffer, updating content if data fits.
     pub fn upload_vertex_buffer(&mut self, name: &HandleId, data: &[u8]) {
+        self.pool.uploaded_revs.remove(name);
+        self.upload_vertex_buffer_inner(name, data);
+    }
+
+    fn upload_vertex_buffer_if_dirty(&mut self, name: &HandleId, data: &[u8], rev: u64) {
+        if rev != 0
+            && self.pool.vertex_buffers.contains_key(name)
+            && self.pool.uploaded_revs.get(name) == Some(&rev)
+        {
+            return;
+        }
+        self.upload_vertex_buffer_inner(name, data);
+        if rev != 0 {
+            self.pool.uploaded_revs.insert(Arc::clone(name), rev);
+        }
+    }
+
+    fn upload_vertex_buffer_inner(&mut self, name: &HandleId, data: &[u8]) {
         let min_size = ((data.len() as u64 + 3) & !3).max(16);
         if let Some((buf, capacity)) = self.pool.vertex_buffers.get_mut(name) {
             if data.len() <= *capacity {
@@ -212,6 +248,24 @@ impl GpuEngine {
 
     /// Gets or creates a cached GPU Index buffer, updating content if data fits.
     pub fn upload_index_buffer(&mut self, name: &HandleId, data: &[u8], format: IndexFormat) {
+        self.pool.uploaded_revs.remove(name);
+        self.upload_index_buffer_inner(name, data, format);
+    }
+
+    fn upload_index_buffer_if_dirty(&mut self, name: &HandleId, data: &[u8], format: IndexFormat, rev: u64) {
+        if rev != 0
+            && self.pool.index_buffers.contains_key(name)
+            && self.pool.uploaded_revs.get(name) == Some(&rev)
+        {
+            return;
+        }
+        self.upload_index_buffer_inner(name, data, format);
+        if rev != 0 {
+            self.pool.uploaded_revs.insert(Arc::clone(name), rev);
+        }
+    }
+
+    fn upload_index_buffer_inner(&mut self, name: &HandleId, data: &[u8], format: IndexFormat) {
         let min_size = ((data.len() as u64 + 3) & !3).max(16);
         if let Some((buf, capacity, _)) = self.pool.index_buffers.get_mut(name) {
             if data.len() <= *capacity {
@@ -236,6 +290,24 @@ impl GpuEngine {
 
     /// Gets or creates a cached 2D Texture, updating pixels in-place via DMA when dimensions match.
     pub fn upload_texture_2d(&mut self, name: &HandleId, width: u32, height: u32, data: &[u8]) {
+        self.pool.uploaded_revs.remove(name);
+        self.upload_texture_2d_inner(name, width, height, data);
+    }
+
+    fn upload_texture_2d_if_dirty(&mut self, name: &HandleId, width: u32, height: u32, data: &[u8], rev: u64) {
+        if rev != 0
+            && self.pool.textures.contains_key(name)
+            && self.pool.uploaded_revs.get(name) == Some(&rev)
+        {
+            return;
+        }
+        self.upload_texture_2d_inner(name, width, height, data);
+        if rev != 0 {
+            self.pool.uploaded_revs.insert(Arc::clone(name), rev);
+        }
+    }
+
+    fn upload_texture_2d_inner(&mut self, name: &HandleId, width: u32, height: u32, data: &[u8]) {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let size = wgpu::Extent3d {
             width,
@@ -444,6 +516,24 @@ impl GpuEngine {
 
     /// Uploads and synchronizes GPU storage buffers across frames.
     pub fn upload_storage_buffer(&mut self, name: &HandleId, data: &[u8]) {
+        self.pool.uploaded_revs.remove(name);
+        self.upload_storage_buffer_inner(name, data);
+    }
+
+    fn upload_storage_buffer_if_dirty(&mut self, name: &HandleId, data: &[u8], rev: u64) {
+        if rev != 0
+            && self.pool.storage_buffers.contains_key(name)
+            && self.pool.uploaded_revs.get(name) == Some(&rev)
+        {
+            return;
+        }
+        self.upload_storage_buffer_inner(name, data);
+        if rev != 0 {
+            self.pool.uploaded_revs.insert(Arc::clone(name), rev);
+        }
+    }
+
+    fn upload_storage_buffer_inner(&mut self, name: &HandleId, data: &[u8]) {
         let min_size = ((data.len() as u64 + 3) & !3).max(16);
         if let Some((buf, capacity)) = self.pool.storage_buffers.get_mut(name) {
             if data.len() <= *capacity {
@@ -662,8 +752,12 @@ impl GpuEngine {
         for b in bindings {
             let res = scene.spec.resources.iter().find(|r| r.name() == b.name.as_ref()).unwrap();
             match res {
-                ResourceSpec::Uniform { name, data, .. } => self.upload_uniform_buffer(name, data),
-                ResourceSpec::Texture2D { name, width, height, data } => self.upload_texture_2d(name, *width, *height, data),
+                ResourceSpec::Uniform { name, data, .. } => {
+                    self.upload_uniform_buffer_if_dirty(name, data, scene.resource_rev(name));
+                }
+                ResourceSpec::Texture2D { name, width, height, data } => {
+                    self.upload_texture_2d_if_dirty(name, *width, *height, data, scene.resource_rev(name));
+                }
                 ResourceSpec::Texture2DArray { name, width, height, layers, mip_level_count } => {
                     self.ensure_texture_2d_array(name, *width, *height, *layers, *mip_level_count);
                 }
@@ -672,7 +766,7 @@ impl GpuEngine {
                 }
                 ResourceSpec::StorageBuffer { name, .. } => {
                     let data = scene.raw_storage_buffers.get(name).map(|v| v.as_slice()).unwrap_or(&[]);
-                    self.upload_storage_buffer(name, data);
+                    self.upload_storage_buffer_if_dirty(name, data, scene.resource_rev(name));
                 }
                 _ => {}
             }
@@ -1038,17 +1132,21 @@ impl GpuEngine {
             for b in &bindings_clone {
                 if let Some(res) = scene.spec.resources.iter().find(|r| r.name() == b.name.as_ref()) {
                     match res {
-                        ResourceSpec::Uniform { name, data, .. } => self.upload_uniform_buffer(name, data),
-                        ResourceSpec::Texture2D { name, width, height, data } => self.upload_texture_2d(name, *width, *height, data),
-                ResourceSpec::Texture2DArray { name, width, height, layers, mip_level_count } => {
-                    self.ensure_texture_2d_array(name, *width, *height, *layers, *mip_level_count);
-                }
+                        ResourceSpec::Uniform { name, data, .. } => {
+                            self.upload_uniform_buffer_if_dirty(name, data, scene.resource_rev(name));
+                        }
+                        ResourceSpec::Texture2D { name, width, height, data } => {
+                            self.upload_texture_2d_if_dirty(name, *width, *height, data, scene.resource_rev(name));
+                        }
+                        ResourceSpec::Texture2DArray { name, width, height, layers, mip_level_count } => {
+                            self.ensure_texture_2d_array(name, *width, *height, *layers, *mip_level_count);
+                        }
                         ResourceSpec::Sampler { name, address_mode_u, address_mode_v, mag_filter, min_filter, mipmap_filter } => {
                             self.create_sampler(name, *address_mode_u, *address_mode_v, *mag_filter, *min_filter, *mipmap_filter);
                         }
                         ResourceSpec::StorageBuffer { name, .. } => {
                             let data = scene.raw_storage_buffers.get(name).map(|v| v.as_slice()).unwrap_or(&[]);
-                            self.upload_storage_buffer(name, data);
+                            self.upload_storage_buffer_if_dirty(name, data, scene.resource_rev(name));
                         }
                         _ => {}
                     }
@@ -1058,19 +1156,19 @@ impl GpuEngine {
             // Pre-warm all vertex buffers bound to this pipeline
             for res_name in &pipeline_spec.bound_resources {
                 if let Some((vertex_data, _, _)) = scene.raw_vertex_buffers.get(res_name) {
-                    self.upload_vertex_buffer(res_name, vertex_data);
+                    self.upload_vertex_buffer_if_dirty(res_name, vertex_data, scene.resource_rev(res_name));
                 }
             }
 
             if let Some(vb_name) = &draw.vertex_buffer_name {
                 if let Some((vertex_data, _, _)) = scene.raw_vertex_buffers.get(vb_name) {
-                    self.upload_vertex_buffer(vb_name, vertex_data);
+                    self.upload_vertex_buffer_if_dirty(vb_name, vertex_data, scene.resource_rev(vb_name));
                 }
             }
 
             if let Some(ib_name) = &draw.index_buffer_name {
                 let (index_data, _, format) = scene.raw_index_buffers.get(ib_name).unwrap();
-                self.upload_index_buffer(ib_name, index_data, *format);
+                self.upload_index_buffer_if_dirty(ib_name, index_data, *format, scene.resource_rev(ib_name));
             }
         }
 

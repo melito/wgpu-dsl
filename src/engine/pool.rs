@@ -16,6 +16,7 @@ pub struct GpuResourcePool {
     pub texture_arrays: HashMap<HandleId, (wgpu::Texture, wgpu::TextureView, u32, u32, u32, u32)>,
     pub samplers: HashMap<HandleId, wgpu::Sampler>,
     pub storage_buffers: HashMap<HandleId, (wgpu::Buffer, usize)>,
+    pub uploaded_revs: HashMap<HandleId, u64>,
 }
 
 impl GpuResourcePool {
@@ -40,6 +41,7 @@ impl GpuResourcePool {
         self.texture_arrays.clear();
         self.samplers.clear();
         self.storage_buffers.clear();
+        self.uploaded_revs.clear();
     }
 
     /// Creates a `wgpu::BindGroupEntry` directly from a synthesized binding descriptor.
